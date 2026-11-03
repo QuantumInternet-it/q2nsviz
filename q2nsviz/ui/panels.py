@@ -5,17 +5,20 @@
 # This program is released under the MIT License - see LICENSE for details.
 # -----------------------------------------------------------------------------
 
+import time
 from typing import Any
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QTextCursor
 from PyQt6.QtWidgets import (
+    QCheckBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QPushButton,
+    QScrollArea,
     QSlider,
     QTableWidget,
     QTableWidgetItem,
@@ -168,6 +171,13 @@ class ControlPanel(QFrame):
         self.speed_label = QLabel("")
         self.speed_label.setMinimumWidth(60)
         speed_row.addWidget(self.speed_label)
+        self.skip_idle = QCheckBox("Skip idle")
+        self.skip_idle.setToolTip(
+            "During playback, shorten the stretches in which nothing changes on the canvas.\n"
+            "Off: every stretch is played in proportion to the simulated time."
+        )
+        self.skip_idle.setChecked(False)
+        speed_row.addWidget(self.skip_idle, 0, Qt.AlignmentFlag.AlignVCenter)
         sliders_box.addLayout(speed_row)
 
         layout.addLayout(sliders_box, 1)
@@ -205,6 +215,8 @@ class InfoPanel(QFrame):
 
     @ingroup q2nsviz_panels
     """
+
+    CHART_REFRESH_MS = 50
 
     def __init__(self):
         super().__init__()
@@ -340,9 +352,15 @@ class InfoPanel(QFrame):
 
         if MATPLOTLIB_AVAILABLE:
             charts_widget = QWidget()
+            self._charts_tab = charts_widget
             charts_layout = QVBoxLayout(charts_widget)
             self.chart_canvas = ChartCanvas()
-            charts_layout.addWidget(self.chart_canvas)
+            chart_scroll = QScrollArea()
+            chart_scroll.setWidgetResizable(True)
+            chart_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            chart_scroll.setStyleSheet("QScrollArea { background: transparent; }")
+            chart_scroll.setWidget(self.chart_canvas)
+            charts_layout.addWidget(chart_scroll)
             save_btn = QPushButton("Save chart as PNG/PDF\u2026")
             self._save_btn = save_btn
             save_btn.setStyleSheet(f"""
@@ -363,10 +381,15 @@ class InfoPanel(QFrame):
             self.tabs.addTab(charts_widget, "Charts")
         else:
             self.chart_canvas = None
+            self._charts_tab = None
 
         layout.addWidget(self.tabs)
 
         self._last_chart_state: tuple | None = None
+        self._chart_drawn_at = 0.0
+        self._chart_timer = QTimer(self)
+        self._chart_timer.setSingleShot(True)
+        self._chart_timer.timeout.connect(self.flush_charts)
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
     def _save_chart(self):
@@ -380,7 +403,8 @@ class InfoPanel(QFrame):
             "PNG Image (*.png);;PDF Document (*.pdf);;SVG Vector (*.svg);;All Files (*)",
         )
         if path:
-            self.chart_canvas.fig.savefig(path, dpi=300, bbox_inches="tight")
+            self.flush_charts()
+            self.chart_canvas.save(path, dpi=300, bbox_inches="tight")
 
     def _on_tab_changed(self, _index: int):
         """Re-render the chart when the chart tab is brought into view.
@@ -390,10 +414,10 @@ class InfoPanel(QFrame):
         """
         if (
             self.chart_canvas
-            and self.tabs.currentWidget() is self.chart_canvas.parent()
+            and self.tabs.currentWidget() is self._charts_tab
             and self._last_chart_state is not None
         ):
-            self.chart_canvas.update_charts(*self._last_chart_state)
+            self.flush_charts()
 
     @staticmethod
     def _format_log_line(event: dict[str, Any]) -> str:
@@ -406,8 +430,8 @@ class InfoPanel(QFrame):
         """Show the first *visible* entries of the trace's ``traceText`` log.
 
         The log only grows as the clock advances, so stepping forward appends
-        the new lines instead of re-rendering the whole document; the view is
-        rebuilt only when the user scrubs backward or loads a new trace.
+        the new lines and scrubbing backward removes the trailing ones; the
+        document is rebuilt only when a new trace is loaded.
 
         @param log_events  ``SimulationStateManager.log_events`` -- every
                            ``traceText`` event of the trace, in time order.
@@ -475,16 +499,25 @@ class InfoPanel(QFrame):
             ("Discarded Qubits", str(discarded)),
             ("Entangled States (≥2)", str(entangled)),
         ]
-        self.stats_table.setRowCount(len(stats))
-        for i, (prop, value) in enumerate(stats):
-            self.stats_table.setItem(i, 0, QTableWidgetItem(prop))
-            self.stats_table.setItem(i, 1, QTableWidgetItem(value))
+        table = self.stats_table
+        if table.rowCount() != len(stats):
+            table.setRowCount(len(stats))
+            for i, (prop, value) in enumerate(stats):
+                table.setItem(i, 0, QTableWidgetItem(prop))
+                table.setItem(i, 1, QTableWidgetItem(value))
+            return
+        for i, (_, value) in enumerate(stats):
+            item = table.item(i, 1)
+            if item.text() != value:
+                item.setText(value)
 
     def update_entanglement(self, states: dict[str, tuple[str, ...]]):
         """Refresh the entanglement-states tab.
 
         Rows are sorted by descending component size, then alphabetically,
-        so the largest entangled states appear at the top.
+        so the largest entangled states appear at the top.  Only the rows
+        whose content changed are rewritten, so that a playback does not
+        rebuild the whole table at every frame.
 
         @param states  Multi-qubit entanglement groups from
                        ``Snapshot.entangled_states``.
@@ -492,25 +525,52 @@ class InfoPanel(QFrame):
         ordered_states = sorted(
             (sorted(members) for members in states.values()), key=lambda members: (-len(members), members)
         )
-        self.entangle_table.setHorizontalHeaderLabels(["State", "Qubits"])
-        self.entangle_table.setRowCount(len(ordered_states))
+        table = self.entangle_table
+        kept = min(table.rowCount(), len(ordered_states))
+        table.setRowCount(len(ordered_states))
         for i, members in enumerate(ordered_states):
-            self.entangle_table.setItem(i, 0, QTableWidgetItem(f"State {i + 1}"))
-            self.entangle_table.setItem(i, 1, QTableWidgetItem(", ".join(members)))
+            text = ", ".join(members)
+            item = table.item(i, 1) if i < kept else None
+            if item is None:
+                table.setItem(i, 0, QTableWidgetItem(f"State {i + 1}"))
+                table.setItem(i, 1, QTableWidgetItem(text))
+            elif item.text() != text:
+                item.setText(text)
 
     def update_charts(self, state_manager, snap):
         """Forward chart data to ``ChartCanvas`` if the Charts tab is visible.
 
         Stores ``(state_manager, snap)`` so the charts can be redrawn
-        lazily when the user switches to the Charts tab.
+        lazily when the user switches to the Charts tab.  While the tab is
+        visible the charts are redrawn at most once every
+        ``CHART_REFRESH_MS``: during playback they follow the clock at that
+        rate, and an update that arrives within the interval is drawn when
+        it ends, so the charts always settle on the last state they were
+        given (after a step, a scrub or a pause).
 
         @param state_manager  Shared ``SimulationStateManager`` instance.
         @param snap           ``Snapshot`` at the current simulation time,
                               queried by the controller.
         """
         self._last_chart_state = (state_manager, snap)
-        if self.chart_canvas and self.tabs.currentWidget() is self.chart_canvas.parent():
-            self.chart_canvas.update_charts(state_manager, snap)
+        if not (self.chart_canvas and self.tabs.currentWidget() is self._charts_tab):
+            return
+        elapsed_ms = (time.monotonic() - self._chart_drawn_at) * 1000
+        if elapsed_ms >= self.CHART_REFRESH_MS:
+            self.flush_charts()
+        elif not self._chart_timer.isActive():
+            self._chart_timer.start(max(1, round(self.CHART_REFRESH_MS - elapsed_ms)))
+
+    def flush_charts(self):
+        """Draw the charts for the last state received, now."""
+        self._chart_timer.stop()
+        if (
+            self.chart_canvas
+            and self._last_chart_state is not None
+            and self.tabs.currentWidget() is self._charts_tab
+        ):
+            self._chart_drawn_at = time.monotonic()
+            self.chart_canvas.update_charts(*self._last_chart_state)
 
     def apply_theme(self):
         """Re-apply the active color palette to all styled elements.

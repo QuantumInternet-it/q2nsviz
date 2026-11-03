@@ -7,7 +7,7 @@
 
 DOXYFILE_ENCODING      = UTF-8
 PROJECT_NAME           = Q2NSViz
-PROJECT_NUMBER         = 0.1.0
+PROJECT_NUMBER         = 0.2.0
 PROJECT_BRIEF          = "Q2NS trace visualizer"
 PROJECT_LOGO           = .doxygen/assets/logo-qnattynet.png
 PROJECT_ICON           =
@@ -174,7 +174,8 @@ HTML_EXTRA_FILES       = .doxygen/assets/logo-qnattynet.png \
                          .doxygen/assets/logo-quantuminternet.png \
                          .doxygen/assets/logo-erc.png \
                          .doxygen/assets/logo-unina.png \
-                         .doxygen/js/site-custom.js
+                         .doxygen/js/site-custom.js \
+                         doc/trace-format.schema.json
 HTML_COLORSTYLE        = LIGHT
 HTML_COLORSTYLE_HUE    = 220
 HTML_COLORSTYLE_SAT    = 100
@@ -288,7 +289,6 @@ PLANTUML_CFG_FILE      =
 PLANTUML_INCLUDE_PATH  =
 DOT_GRAPH_MAX_NODES    = 50
 MAX_DOT_GRAPH_DEPTH    = 0
-DOT_MULTI_TARGETS      = YES
 GENERATE_LEGEND        = YES
 DOT_CLEANUP            = YES
 MSCGEN_TOOL            =

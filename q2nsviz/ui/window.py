@@ -24,6 +24,8 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSpacerItem,
+    QSplitter,
+    QSplitterHandle,
     QVBoxLayout,
     QWidget,
 )
@@ -74,6 +76,74 @@ def _tinted_pixmap(src: QPixmap, color: QColor) -> QPixmap:
     return out
 
 
+class _ElidedLabel(QLabel):
+    """A label that shortens its text with an ellipsis when there is no room for it.
+
+    A plain ``QLabel`` imposes the width of its text on the layout, and with
+    it on the window.  This one accepts any width: it is painted as usual
+    when the text fits, and elided otherwise.
+    """
+
+    def __init__(self, text: str):
+        super().__init__(text)
+        self.setMinimumWidth(1)
+
+    def paintEvent(self, event):
+        rect = self.contentsRect()
+        if self.fontMetrics().horizontalAdvance(self.text()) <= rect.width():
+            super().paintEvent(event)
+            return
+        painter = QPainter(self)
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        elided = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, rect.width())
+        painter.drawText(rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), elided)
+
+
+class _DividerHandle(QSplitterHandle):
+    """Handle of ``_Divider``: a double click restores the default split."""
+
+    def mouseDoubleClickEvent(self, event):
+        self.splitter().restore()
+
+
+class _Divider(QSplitter):
+    """Canvas and side panel side by side, with a handle between them that the user can drag.
+
+    Until the handle is dragged, the two share the width as the fixed
+    layout of v0.1.0 did, two thirds and one third; a double click on the
+    handle returns to that.
+    """
+
+    def __init__(self):
+        super().__init__(Qt.Orientation.Horizontal)
+        self.setHandleWidth(10)
+        self.setChildrenCollapsible(False)
+        self.setStyleSheet("QSplitter::handle { background: transparent; }")
+        self._dragged = False
+        self.splitterMoved.connect(self._on_dragged)
+
+    def createHandle(self):
+        return _DividerHandle(self.orientation(), self)
+
+    def _on_dragged(self, _position: int, _index: int):
+        self._dragged = True
+
+    def restore(self):
+        """Return to the default split."""
+        self._dragged = False
+        self._share()
+
+    def _share(self):
+        room = self.width() - self.handleWidth()
+        first = round(room * 2 / 3)
+        self.setSizes([first, room - first])
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not self._dragged and self.count() == 2:
+            self._share()
+
+
 class PlaybackController:
     """Owns the simulation clock, playback timer, and all time-navigation logic.
 
@@ -85,11 +155,19 @@ class PlaybackController:
     Call ``connect_signals()`` once after construction to wire ``ControlPanel``
     signals, and ``setup_for_file()`` each time a new trace is loaded.
 
+    Playback advances uniformly in simulated time.  With the "Skip idle"
+    toggle on, a stretch in which nothing changes on the canvas -- no
+    transfer in flight, no operation in progress, no event -- is shortened
+    to ``IDLE_PAUSE_TICKS`` ticks: the clock jumps ahead within the stretch,
+    never across a keyframe, so no state and no event is skipped.
+
     @param state_manager  Shared ``SimulationStateManager`` instance.
     @param control_panel  ``ControlPanel`` providing slider, speed, and loop widgets.
     @param on_update      Callback invoked (with no arguments) after every time step.
     @ingroup q2nsviz_app
     """
+
+    IDLE_PAUSE_TICKS = 30
 
     def __init__(self, state_manager: SimulationStateManager, control_panel: ControlPanel, on_update):
         self.state_manager = state_manager
@@ -97,6 +175,8 @@ class PlaybackController:
         self._on_update = on_update
         self.current_sim_time_ns: int = 0
         self.is_playing: bool = False
+        self._busy_starts: list[int] = []
+        self._busy_ends: list[int] = []
         self._timer = QTimer()
         self._timer.setInterval(16)
         self._timer.timeout.connect(self._tick)
@@ -122,11 +202,61 @@ class PlaybackController:
         self.is_playing = False
         self._timer.stop()
         self.control_panel.set_playing(False)
+        self._index_activity()
         if self.state_manager.time_array:
             self.control_panel.time_slider.setMaximum(len(self.state_manager.time_array) - 1)
             self.control_panel.time_slider.blockSignals(True)
             self.control_panel.time_slider.setValue(0)
             self.control_panel.time_slider.blockSignals(False)
+
+    def _index_activity(self) -> None:
+        """Record the spans of simulated time in which the canvas is animated.
+
+        Between two keyframes the picture changes only while a qubit, a
+        classical bit or a packet is in flight; an operation in progress
+        (the ring around a qubit) counts as activity too, so that its
+        duration is always played in full.  The spans are merged and kept
+        sorted, to answer "is anything moving at time t" by binary search.
+        """
+        spans: list[tuple[int, int]] = []
+        for event in self.state_manager.events:
+            t0, t1 = event.get("t0_ns"), event.get("t1_ns")
+            if t0 is not None and t1 is not None and t1 > t0:
+                spans.append((t0, t1))
+            duration, t_end = event.get("duration_ns"), event.get("t_ns")
+            if duration and duration > 0 and t_end is not None:
+                spans.append((max(0, t_end - duration), t_end))
+        spans.sort()
+        starts: list[int] = []
+        ends: list[int] = []
+        for start, end in spans:
+            if ends and start <= ends[-1]:
+                ends[-1] = max(ends[-1], end)
+            else:
+                starts.append(start)
+                ends.append(end)
+        self._busy_starts, self._busy_ends = starts, ends
+
+    def _idle_jump(self, t_ns: int, advance_ns: int) -> int | None:
+        """Return the time to jump to when nothing changes for a long while after *t_ns*.
+
+        The jump lands ``IDLE_PAUSE_TICKS`` ticks before the next keyframe,
+        so it stays inside the stretch between two keyframes: every
+        keyframe is still reached by an ordinary tick.  ``None`` when the
+        toggle is off, when something is moving at *t_ns*, or when the next
+        keyframe is near enough.
+        """
+        if not self.control_panel.skip_idle.isChecked():
+            return None
+        k = bisect.bisect_right(self._busy_starts, t_ns) - 1
+        if k >= 0 and t_ns < self._busy_ends[k]:
+            return None
+        keyframes = self.state_manager.time_array
+        i = bisect.bisect_right(keyframes, t_ns)
+        if i >= len(keyframes):
+            return None
+        target = keyframes[i] - self.IDLE_PAUSE_TICKS * advance_ns
+        return target if target > t_ns + advance_ns else None
 
     def reset(self):
         """Stop playback, return to t = 0, and restore the slider to its default range."""
@@ -134,6 +264,7 @@ class PlaybackController:
         self._timer.stop()
         self.control_panel.set_playing(False)
         self.current_sim_time_ns = 0
+        self._busy_starts, self._busy_ends = [], []
         slider = self.control_panel.time_slider
         slider.blockSignals(True)
         slider.setValue(0)
@@ -231,7 +362,8 @@ class PlaybackController:
         """Advance playback by one wall-clock frame and invoke the update callback.
 
         Each 16 ms tick advances ``current_sim_time_ns`` by an amount proportional
-        to the speed-slider multiplier (same log scale as ``_on_speed_changed``).
+        to the speed-slider multiplier (same log scale as ``_on_speed_changed``),
+        or jumps ahead inside a long stretch with nothing changing (``_idle_jump``).
         Stops or loops at the final event timestamp depending on the loop-button state.
         """
         if not self.is_playing or not self.state_manager.time_array:
@@ -240,7 +372,9 @@ class PlaybackController:
         exp = 2.778 * (speed - 1) / 99
         target_ticks = 3600 / (10**exp)
         advance_ns = max(1, int(self.state_manager.t_max / target_ticks))
-        self.current_sim_time_ns = min(self.current_sim_time_ns + advance_ns, self.state_manager.t_max)
+        jump = self._idle_jump(self.current_sim_time_ns, advance_ns)
+        target = self.current_sim_time_ns + advance_ns if jump is None else jump
+        self.current_sim_time_ns = min(target, self.state_manager.t_max)
         if self.current_sim_time_ns >= self.state_manager.t_max:
             if self.control_panel.loop_btn.isChecked():
                 self.current_sim_time_ns = 0
@@ -271,9 +405,8 @@ class QuantumVisualizerWindow(QMainWindow):
         self._last_filename: str | None = None
 
         self.setWindowTitle("Q2NSViz - Quantum Network Trace Visualizer")
-        self.resize(1600, 900)
-        self._center_on_screen()
         self._setup_ui()
+        self._fit_to_screen()
         # PlaybackController is created after _setup_ui so that control_panel exists.
         self.playback = PlaybackController(self.state_manager, self.control_panel, self._update_visualization)
         self.playback.connect_signals()
@@ -288,17 +421,26 @@ class QuantumVisualizerWindow(QMainWindow):
                 font-size: 12px;
             }}
         """)
-        self.statusBar().showMessage("Ready \u2014 Load a simulation file to begin")
+        self.statusBar().showMessage("Ready. Load a simulation file to begin.")
         self._setup_shortcuts()
 
-    def _center_on_screen(self):
+    DEFAULT_SIZE = (1600, 948)
+
+    def _fit_to_screen(self):
+        """Open at the default size, or smaller on a screen that cannot hold it, centered.
+
+        40 px are left for the title bar, which is outside the size of the window.
+        """
+        width, height = self.DEFAULT_SIZE
         screen = QApplication.primaryScreen()
         if screen is None:
+            self.resize(width, height)
             return
         geo = screen.availableGeometry()
+        self.resize(min(width, geo.width()), min(height, geo.height() - 40))
         x = (geo.width() - self.width()) // 2
         y = (geo.height() - self.height()) // 2
-        self.move(geo.left() + x, geo.top() + y)
+        self.move(geo.left() + max(x, 0), geo.top() + max(y, 0))
 
     def _setup_ui(self):
         central = QWidget()
@@ -310,17 +452,13 @@ class QuantumVisualizerWindow(QMainWindow):
         self._top_bar = top_bar
         main_layout.addWidget(top_bar)
 
-        content = QHBoxLayout()
-        content.setSpacing(10)
+        self.divider = _Divider()
         self.canvas = NetworkCanvas(self.state_manager)
-        content.addWidget(self.canvas, 2)
-
-        right_panel = QVBoxLayout()
-        right_panel.setSpacing(10)
         self.info_panel = InfoPanel()
-        right_panel.addWidget(self.info_panel, 1)
-        content.addLayout(right_panel, 1)
-        main_layout.addLayout(content, 1)
+        self.divider.addWidget(self.canvas)
+        self.divider.addWidget(self.info_panel)
+        self.divider.handle(1).setToolTip("Drag to resize, double-click to restore")
+        main_layout.addWidget(self.divider, 1)
 
         self.control_panel = ControlPanel()
         main_layout.addWidget(self.control_panel)
@@ -374,7 +512,7 @@ class QuantumVisualizerWindow(QMainWindow):
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(8, 6, 8, 6)
 
-        # --- Left side: logo + title ---
+        # Left side: logo and title
         _assets_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
         logo_path = os.path.join(_assets_dir, "logo-qnattynet.png")
         self._logo_label = QLabel()
@@ -393,7 +531,7 @@ class QuantumVisualizerWindow(QMainWindow):
         layout.addWidget(self._logo_label, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addSpacing(12)
 
-        self._title_label = QLabel("Q2NSViz \u2014 Quantum Network Trace Visualizer")
+        self._title_label = _ElidedLabel("Q2NSViz: Quantum Network Trace Visualizer")
         self._title_label.setStyleSheet(
             f"color: {Theme.TEXT_PRIMARY.name()}; font-size: 16px; font-weight: 600; background: transparent;"
         )
@@ -402,7 +540,7 @@ class QuantumVisualizerWindow(QMainWindow):
 
         layout.addStretch()
 
-        # --- Right side ---
+        # Right side
         self._dark_btn = QPushButton("Dark")
         self._dark_btn.setObjectName("secondary")
         self._dark_btn.setToolTip("Switch to dark / light mode")
@@ -416,6 +554,13 @@ class QuantumVisualizerWindow(QMainWindow):
         self._legend_btn.setChecked(True)
         self._legend_btn.clicked.connect(self._toggle_legend)
         layout.addWidget(self._legend_btn)
+
+        self._arrange_btn = QPushButton("Arrange")
+        self._arrange_btn.setObjectName("secondary")
+        self._arrange_btn.setToolTip("Arrange the nodes automatically, or as placed by the trace (A)")
+        self._arrange_btn.setCheckable(True)
+        self._arrange_btn.clicked.connect(self._toggle_arrangement)
+        layout.addWidget(self._arrange_btn)
 
         help_btn = QPushButton("Shortcuts")
         help_btn.setObjectName("secondary")
@@ -461,6 +606,11 @@ class QuantumVisualizerWindow(QMainWindow):
         QShortcut(QKeySequence("End"), self).activated.connect(self.playback.jump_to_end)
         QShortcut(QKeySequence("L"), self).activated.connect(self._toggle_legend)
         QShortcut(QKeySequence("N"), self).activated.connect(self._toggle_node_labels)
+        QShortcut(QKeySequence("A"), self).activated.connect(self._toggle_arrangement)
+        QShortcut(QKeySequence("F"), self).activated.connect(self.canvas.fit_view)
+        for key in ("+", "="):
+            QShortcut(QKeySequence(key), self).activated.connect(lambda: self.canvas.zoom_by(1.25))
+        QShortcut(QKeySequence("-"), self).activated.connect(lambda: self.canvas.zoom_by(0.8))
 
     def _load_file(self):
         filename, _ = QFileDialog.getOpenFileName(
@@ -470,11 +620,12 @@ class QuantumVisualizerWindow(QMainWindow):
             self.load_file(filename)
 
     def load_file(self, filename: str):
-        """Load a Q2NS simulation trace from *filename* and initialize playback.
+        """Load a simulation trace from *filename* and initialize playback.
 
         Calls ``EventFileParser.load_from_file()``, resets the state manager,
-        and repaints all child widgets at simulation time zero.  Any parse errors are
-        counted and displayed in the status bar without aborting the load.
+        and repaints all child widgets at simulation time zero.  Parse errors and
+        validation issues are counted in the status bar and written to the log,
+        without aborting the load.
 
         @param filename  Absolute path to the trace file.
         @warning         Displays a ``QMessageBox.critical`` dialog on
@@ -487,14 +638,22 @@ class QuantumVisualizerWindow(QMainWindow):
             self.playback.setup_for_file()
             self.canvas.reset()
             self._update_visualization()
-            status = f"Loaded: {os.path.basename(filename)} — {len(events)} events"
+            QTimer.singleShot(0, self._prepare_charts)
+            status = f"Loaded: {os.path.basename(filename)} ({len(events)} events)"
             if parse_errors:
                 status += f" | {len(parse_errors)} line(s) skipped (parse errors)"
                 logger.warning("Parse errors in %s: %s", filename, parse_errors)
+            if self.state_manager.validation_issues:
+                status += f" | {len(self.state_manager.validation_issues)} validation issue(s), see the log"
             self.statusBar().showMessage(status)
         except Exception as exc:
             QMessageBox.critical(self, "Load Error", f"Failed to load file:\n{exc}")
             logger.exception("Failed to load file: %s", filename)
+
+    def _prepare_charts(self):
+        """Compute the chart series of the loaded trace ahead of their first display."""
+        if self.info_panel.chart_canvas is not None:
+            self.info_panel.chart_canvas.prepare(self.state_manager)
 
     def _reset_simulation(self):
         """Stop playback, clear all loaded state, and return the UI to its initial state."""
@@ -506,7 +665,7 @@ class QuantumVisualizerWindow(QMainWindow):
         self.info_panel.update_log([], 0)
         self.info_panel.entangle_table.setRowCount(0)
         self.info_panel.stats_table.setRowCount(0)
-        self.statusBar().showMessage("Ready \u2014 Load a simulation file to begin")
+        self.statusBar().showMessage("Ready. Load a simulation file to begin.")
 
     def _update_visualization(self):
         """Query the replay engine once and dispatch the state to all child widgets.
@@ -560,6 +719,10 @@ class QuantumVisualizerWindow(QMainWindow):
         visible = self.canvas.toggle_legend()
         self._legend_btn.setChecked(visible)
 
+    def _toggle_arrangement(self):
+        """Arrange the nodes automatically, or place them as the trace does; syncs the toolbar button state."""
+        self._arrange_btn.setChecked(self.canvas.toggle_arrangement())
+
     def _toggle_node_labels(self):
         """Show or hide node labels on the canvas."""
         self.canvas.toggle_node_labels()
@@ -570,7 +733,7 @@ class QuantumVisualizerWindow(QMainWindow):
             self, "Export Canvas", "canvas.png", "PNG Image (*.png);;JPEG Image (*.jpg);;All Files (*)"
         )
         if path:
-            self.canvas.grab().save(path)
+            self.canvas.picture().save(path)
 
     def _reload_file(self):
         """Reload the last opened trace file."""
@@ -607,6 +770,17 @@ class QuantumVisualizerWindow(QMainWindow):
             f"    <td style='padding-left:14px;'>Toggle legend</td></tr>"
             f"<tr><td align='right'><span style='{_kb}'>N</span></td>"
             f"    <td style='padding-left:14px;'>Toggle node labels</td></tr>"
+            f"<tr><td colspan='2' style='padding-top:10px;padding-bottom:4px;'><b>Network view</b></td></tr>"
+            f"<tr><td align='right'><span style='{_kb}'>A</span></td>"
+            f"    <td style='padding-left:14px;'>Arrange the nodes automatically / as in the trace</td></tr>"
+            f"<tr><td align='right'>"
+            f"    <span style='{_kb}'>+</span>&nbsp;"
+            f"    <span style='{_kb}'>&#8722;</span></td>"
+            f"    <td style='padding-left:14px;'>Zoom in / out (or scroll on the canvas)</td></tr>"
+            f"<tr><td align='right'><span style='{_kb}'>F</span></td>"
+            f"    <td style='padding-left:14px;'>Fit to the canvas (or double-click)</td></tr>"
+            f"<tr><td align='right'><span style='{_kb}'>Drag</span></td>"
+            f"    <td style='padding-left:14px;'>Move the network</td></tr>"
             f"</table>"
         )
         QMessageBox.information(self, "Keyboard Shortcuts", html)
@@ -657,7 +831,7 @@ def main(initial_file: str | None = None):
     """Launch the Quantum Network Visualizer application."""
     app = QApplication(sys.argv)
     app.setApplicationName("Q2NSViz")
-    app.setApplicationDisplayName("Q2NSViz \u2014 Quantum Network Trace Visualizer")
+    app.setApplicationDisplayName("Q2NSViz: Quantum Network Trace Visualizer")
     app.setStyle("Fusion")
     app.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.GeneralFont))
 
@@ -667,6 +841,12 @@ def main(initial_file: str | None = None):
 
     window = QuantumVisualizerWindow()
     window.show()
+
+    def report_error(exc_type, exc, tb):
+        logger.error("Unexpected error", exc_info=(exc_type, exc, tb))
+        window.statusBar().showMessage(f"Error: {exc} (details in the log)")
+
+    sys.excepthook = report_error
 
     if initial_file:
         window.load_file(initial_file)

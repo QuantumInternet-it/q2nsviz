@@ -101,7 +101,7 @@ def is_dark() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Theme proxy --- exposes palette entries as class-level attributes.
+# Theme proxy: exposes palette entries as class-level attributes.
 # All consumer code accesses colors via ``Theme.X``
 # ---------------------------------------------------------------------------
 

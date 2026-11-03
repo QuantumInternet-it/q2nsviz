@@ -5,15 +5,17 @@
 # This program is released under the MIT License - see LICENSE for details.
 # -----------------------------------------------------------------------------
 
+import bisect
 import logging
 import math
 
-from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
+from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt
+from PyQt6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap, QTransform
 from PyQt6.QtWidgets import QToolTip, QWidget
 
 from ..logic import SimulationStateManager, Snapshot
-from .theme import Theme, ui_font_family
+from .layout import arrange, fit_scale
+from .theme import Theme, is_dark, ui_font_family
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +48,20 @@ class NetworkCanvas(QWidget):
     10. Legend overlay (optional)
     11. Current-time ``traceText`` overlay
 
+    The network is drawn through a view.  The fitted view shows the whole
+    network and scales the node cards down until no two of them overlap; on
+    top of it the user zooms with the wheel (or a pinch), moves the network
+    by dragging it, and returns to the fitted view with a double click.  The
+    legend and the ``traceText`` overlay do not follow the view.
+
+    ``NODE_GAP`` is the free space that the fitted view keeps between two
+    cards and ``FIT_MIN`` its smallest scale.  The zoom ranges from
+    ``ZOOM_MIN`` times the fitted view to cards ``ZOOM_MAX`` times their
+    natural size, by a factor ``ZOOM_STEP`` per unit of wheel rotation, and
+    a drag leaves at least ``PAN_KEEP`` pixels of the network area inside
+    the widget.  ``MARKER_CAP`` is the number of measured or lost markers
+    drawn in a row under a node; beyond it, the count is written.
+
     A qubit inside an operation window wears a ring whose style names the
     operation: dashed single for ``entangle``, solid single for ``measure``,
     solid double for ``graphMeasure``.
@@ -59,7 +75,7 @@ class NetworkCanvas(QWidget):
     @ingroup q2nsviz_canvas
     """
 
-    # --- Layout constants (pixels) ------------------------------------------
+    # -- Layout constants (pixels) -------------------------------------------
     NODE_WIDTH: int = 120  # pixel width of each node box
     NODE_HEIGHT: int = 70  # pixel height of each node box
     QUBIT_RADIUS: int = 8  # radius of qubit circles
@@ -67,6 +83,13 @@ class NetworkCanvas(QWidget):
     LAYOUT_MARGIN_X: int = 100  # left/right canvas margin for the node layout area
     LAYOUT_MARGIN_Y: int = 75  # top/bottom canvas margin for the node layout area
     LEGEND_RESERVE: int = 210  # left gutter reserved for the legend panel so it never overlaps nodes
+    MARKER_CAP: int = 15
+    NODE_GAP: int = 20
+    FIT_MIN: float = 0.02
+    ZOOM_MIN: float = 0.5
+    ZOOM_MAX: float = 4.0
+    ZOOM_STEP: float = 1.0012
+    PAN_KEEP: int = 80
 
     def __init__(self, state_manager: SimulationStateManager):
         super().__init__()
@@ -84,10 +107,22 @@ class NetworkCanvas(QWidget):
         self.removed_cbits: set[str] = set()
         self._legend_visible: bool = True
         self._show_node_labels: bool = True
-        self.setMinimumSize(600, 400)
+        self.setMinimumSize(480, 300)
         self.setMouseTracking(True)
         self._qubit_positions_cache: dict[str, QPointF] = {}
         self._node_positions_cache: dict[str, QPointF] = {}
+        self._static_pixmap: QPixmap | None = None
+        self._static_key: tuple | None = None
+        self._transit_index: dict[str, tuple] = {}
+        self._marker_sprites: dict[tuple, QPixmap] = {}
+        self._zoom: float = 1.0
+        self._pan = QPointF(0.0, 0.0)
+        self._drag_from: QPointF | None = None
+        self._fit: tuple | None = None
+        self._view = QTransform()
+        self._hint_visible: bool = True
+        self._arranged: bool = False
+        self._arrangement: tuple | None = None
 
     def _events_of(self, event_type: str) -> list[dict]:
         """Return the loaded events of one type, from the manager's load-time index."""
@@ -102,18 +137,21 @@ class NetworkCanvas(QWidget):
         in-progress-operation qubit sets, then triggers a full repaint.
         Must be called from the Qt main thread.
 
+        The removed and lost sets, which grow with the length of the trace, are
+        kept as the read-only views of the snapshot instead of being copied.
+
         @param snap  ``Snapshot`` of the network state to render.
         """
         self._snap = snap
         self.current_time = snap.t_ns
         self.inflight_qubits = set(snap.inflight_qubits)
-        self.removed_qubits = set(snap.removed_qubits)
         self.gate_qubits = set(snap.gate_qubits)
         self.measuring_qubits = set(snap.measuring_qubits)
         self.graph_measuring_qubits = set(snap.graph_measuring_qubits)
         self.inflight_cbits = set(snap.inflight_cbits)
-        self.removed_cbits = set(snap.removed_cbits)
-        self.lost_qubits = set(snap.lost_qubits)
+        self.removed_qubits = snap.removed_qubits
+        self.removed_cbits = snap.removed_cbits
+        self.lost_qubits = snap.lost_qubits
         self.entangled_qubits = set().union(*snap.entangled_states.values())
         self.update()
 
@@ -125,14 +163,20 @@ class NetworkCanvas(QWidget):
         self._snap = None
         self.current_time = 0
         self.inflight_qubits.clear()
-        self.removed_qubits.clear()
+        self.removed_qubits = set()
         self.gate_qubits.clear()
         self.measuring_qubits.clear()
         self.graph_measuring_qubits.clear()
-        self.lost_qubits.clear()
+        self.lost_qubits = set()
         self.entangled_qubits.clear()
         self.inflight_cbits.clear()
-        self.removed_cbits.clear()
+        self.removed_cbits = set()
+        self._static_pixmap = None
+        self._transit_index.clear()
+        self._marker_sprites.clear()
+        self._zoom = 1.0
+        self._pan = QPointF(0.0, 0.0)
+        self._fit = None
         # An empty canvas short-circuits paintEvent before the hit-test caches are
         # rebuilt, so clear them here or hover would still report the old topology.
         self._qubit_positions_cache.clear()
@@ -144,62 +188,321 @@ class NetworkCanvas(QWidget):
 
         Tests each node bounding box first; on a miss, scans in-flight qubits.
         Updates the Qt tooltip text so the OS displays it near the cursor.
+        While the left button is held, the network follows the cursor instead.
 
         @param event  Qt mouse-move event providing the current cursor position.
         """
-        pos = event.position()
-        snap_qubits = self._snap.qubits if self._snap else {}
-        snap_cbits = self._snap.cbits if self._snap else {}
+        if self._drag_from is not None:
+            self._set_view(self._zoom, self._pan + event.position() - self._drag_from)
+            self._drag_from = event.position()
+            return
+        tip = self._tip_at(event.position())
+        if tip is None:
+            QToolTip.hideText()
+            super().mouseMoveEvent(event)
+        else:
+            QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+
+    def _tip_at(self, point: QPointF) -> str | None:
+        """Return the tooltip of the node or qubit drawn at *point* (widget coordinates), if any."""
+        inverse, invertible = self._view.inverted()
+        if not invertible:
+            return None
+        pos = inverse.map(point)
         for node_label, npos in self._node_positions_cache.items():
             if abs(pos.x() - npos.x()) <= self.NODE_WIDTH / 2 and abs(pos.y() - npos.y()) <= self.NODE_HEIGHT / 2:
-                qubit_count = sum(
-                    1 for q in snap_qubits.values() if q.node == node_label and q.label not in self.removed_qubits
-                )
-                cbit_count = sum(
-                    1 for c in snap_cbits.values() if c.node == node_label and c.label not in self.removed_cbits
-                )
-                tip = f"{node_label}  |  qubits: {qubit_count}  cbits: {cbit_count}"
-                QToolTip.showText(event.globalPosition().toPoint(), tip, self)
-                return
+                snap = self._snap
+                qubit_count = cbit_count = 0
+                if snap is not None:
+                    qubit_count = snap.qubits_per_node.get(node_label, 0)
+                    cbit_count = sum(1 for c in snap.live_cbits if snap.cbits[c].node == node_label)
+                return f"{node_label}  |  qubits: {qubit_count}  cbits: {cbit_count}"
         hit_radius = self.QUBIT_RADIUS + 4
         for label, qpos in self._qubit_positions_cache.items():
             dx = pos.x() - qpos.x()
             dy = pos.y() - qpos.y()
             if math.sqrt(dx * dx + dy * dy) <= hit_radius:
-                QToolTip.showText(event.globalPosition().toPoint(), label, self)
-                return
-        QToolTip.hideText()
-        super().mouseMoveEvent(event)
+                return label
+        return None
+
+    def mousePressEvent(self, event):
+        """Start moving the network with the left button."""
+        if event.button() == Qt.MouseButton.LeftButton and self.state_manager.nodes:
+            self._drag_from = event.position()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            QToolTip.hideText()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        """Stop moving the network."""
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_from is not None:
+            self._drag_from = None
+            self.unsetCursor()
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        """Return to the fitted view."""
+        self.fit_view()
+
+    def wheelEvent(self, event):
+        """Zoom around the cursor."""
+        if self.state_manager.nodes and event.phase() != Qt.ScrollPhase.ScrollMomentum:
+            self.zoom_by(self.ZOOM_STEP ** event.angleDelta().y(), event.position())
+        event.accept()
+
+    def event(self, event):
+        """Zoom around the cursor on a pinch of the trackpad; other events are handled as usual."""
+        if (
+            event.type() == QEvent.Type.NativeGesture
+            and event.gestureType() == Qt.NativeGestureType.ZoomNativeGesture
+            and self.state_manager.nodes
+        ):
+            self.zoom_by(1.0 + event.value(), event.position())
+            return True
+        return super().event(event)
+
+    def picture(self) -> QPixmap:
+        """Return the canvas as it is shown, without the hint on the view: the image to export."""
+        self._hint_visible = False
+        try:
+            return self.grab()
+        finally:
+            self._hint_visible = True
+
+    def fit_view(self) -> None:
+        """Show the whole network again, undoing any zoom and move."""
+        self._set_view(1.0, QPointF(0.0, 0.0))
+
+    def zoom_by(self, factor: float, around: QPointF | None = None) -> None:
+        """Zoom the view by *factor*, keeping the point *around* (default: the center) where it is.
+
+        @param factor  Above 1 to zoom in, below 1 to zoom out.
+        @param around  Fixed point of the zoom, in widget coordinates.
+        """
+        if around is None:
+            around = QPointF(self.width() / 2, self.height() / 2)
+        zoom = min(max(self._zoom * factor, self.ZOOM_MIN), self.ZOOM_MAX / self._fit_scale())
+        self._set_view(zoom, around - (around - self._pan) * (zoom / self._zoom))
+
+    def _set_view(self, zoom: float, pan: QPointF) -> None:
+        """Set the zoom and the move applied on top of the fitted view, keeping the network within reach."""
+        keep = self.PAN_KEEP
+        if abs(zoom - 1.0) < 1e-9 and abs(pan.x()) < 0.5 and abs(pan.y()) < 0.5:
+            zoom, pan = 1.0, QPointF(0.0, 0.0)
+        self._zoom = zoom
+        self._pan = QPointF(
+            min(max(pan.x(), keep - zoom * self.width()), self.width() - keep),
+            min(max(pan.y(), keep - zoom * self.height()), self.height() - keep),
+        )
+        self.update()
+
+    def _view_moved(self) -> bool:
+        """Tell whether the user zoomed or moved the fitted view."""
+        return self._zoom != 1.0 or not self._pan.isNull()
+
+    def toggle_arrangement(self) -> bool:
+        """Switch between the node positions of the trace and an automatic arrangement.
+
+        The arrangement keeps the links between the nodes and replaces their
+        positions (see ``layout.arrange``).  Returns the new state.
+        """
+        self._arranged = not self._arranged
+        self.fit_view()
+        return self._arranged
+
+    def _layout_frame(self) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float]]:
+        """Return what the fitted view works with: room available, room per card, margins."""
+        left = self.LEGEND_RESERVE if self._legend_visible else 0
+        return (
+            (self.width() - left, self.height()),
+            (self.NODE_WIDTH + self.NODE_GAP, self.NODE_HEIGHT + self.NODE_GAP),
+            (self.LAYOUT_MARGIN_X, self.LAYOUT_MARGIN_Y),
+        )
+
+    def _arranged_fractions(self) -> list[tuple[float, float]]:
+        """Return the automatic arrangement of the nodes, computed again when the network or the canvas changes.
+
+        The links are the channels of the trace or, in a trace without
+        channels, the pairs of nodes that exchange something.
+        """
+        manager = self.state_manager
+        frame = self._layout_frame()
+        key = (frame, tuple(manager.nodes), tuple((c.from_node, c.to_node) for c in manager.channels))
+        cached = self._arrangement
+        if cached is None or cached[0] != key or cached[1] is not manager.events:
+            links = {(c.from_node, c.to_node) for c in manager.channels}
+            if not links:
+                for kind in ("sendQubit", "sendCbit", "sendPacket"):
+                    links.update((e.get("from"), e.get("to")) for e in self._events_of(kind))
+            cached = (key, manager.events, arrange(list(manager.nodes), links, *frame))
+            self._arrangement = cached
+        return cached[2]
+
+    def _layout_fractions(self) -> list[tuple[float, float]]:
+        """Return the position of every node as a fraction of the layout area."""
+        if self._arranged:
+            return self._arranged_fractions()
+        nodes = self.state_manager.nodes
+        fractions = []
+        for idx, node in enumerate(nodes.values()):
+            if node.has_explicit_position:
+                fractions.append((node.x_pct / 100, node.y_pct / 100))
+            else:
+                angle = (2 * math.pi * idx / len(nodes)) - math.pi / 2
+                fractions.append((0.5 + 0.4 * math.cos(angle), 0.5 + 0.4 * math.sin(angle)))
+        return fractions
+
+    def _fit_scale(self) -> float:
+        """Return the scale of the fitted view: the largest one, at most 1, at which no two node cards overlap.
+
+        The nodes keep their place in the layout area, and the cards are
+        drawn smaller until every pair is ``NODE_GAP`` apart, horizontally or
+        vertically.  The margins of the layout area shrink with the cards,
+        so the room they free is used as well.  The scale is 1 whenever the
+        cards are already apart at their natural size: the view is then the
+        plain layout.  Nodes at the same position cannot be told apart at
+        any scale and are left out; the scale is bounded below by ``FIT_MIN``.
+        """
+        frame = self._layout_frame()
+        fractions = self._layout_fractions()
+        key = (frame, tuple(fractions))
+        if self._fit is None or self._fit[0] != key:
+            self._fit = (key, max(fit_scale(fractions, *frame), self.FIT_MIN))
+        return self._fit[1]
+
+    def _view_transform(self) -> QTransform:
+        """Return the transform from the coordinates of the network to those of the widget.
+
+        The fitted view scales the network around the left edge of the
+        layout area; the zoom and the move set by the user come on top.
+        """
+        fit = self._fit_scale()
+        left = self.LEGEND_RESERVE if self._legend_visible else 0
+        scale = fit * self._zoom
+        return QTransform(scale, 0, 0, scale, self._zoom * left * (1 - fit) + self._pan.x(), self._pan.y())
 
     def paintEvent(self, event):
         """Render one frame of the network visualization.
 
-        Computes node and qubit screen positions once, then executes the
-        layered draw passes listed in the class docstring.  Caches qubit
+        The content that does not depend on the current time (background,
+        channels, node cards, legend) comes from a cached pixmap; the rest --
+        the qubits and classical bits at the nodes, the markers, whatever is
+        in flight, the entanglement edges -- is drawn on top of it, in the
+        layered passes listed in the class docstring.  The work done here
+        depends on what is live at the current time, not on the length of
+        the trace.  The network is drawn through the view transform, the
+        legend and the overlays in widget coordinates.  Caches qubit
         positions in ``_qubit_positions_cache`` for use by the tooltip
         hit-test in ``mouseMoveEvent``.
         """
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), Theme.BG_DARK)
         if not self.state_manager.nodes:
+            painter.fillRect(self.rect(), Theme.BG_DARK)
             self._draw_empty_state(painter)
             return
         node_positions = self._calculate_positions()
-        qubit_positions = self._get_qubit_positions(node_positions)
-        self._draw_channels(painter, node_positions)
-        self._draw_nodes(painter, node_positions)
+        view = self._view_transform()
+        painter.drawPixmap(0, 0, self._static_layer(node_positions, view))
+        painter.setWorldTransform(view)
+        qubits_by_node, cbits_by_node = self._live_by_node()
+        qubit_positions = self._get_qubit_positions(node_positions, qubits_by_node)
+        for node_label, center in node_positions.items():
+            self._draw_node_qubits(painter, center, qubits_by_node.get(node_label, ()))
+            self._draw_node_cbits(painter, center, cbits_by_node.get(node_label, ()))
         self._draw_lost_qubits(painter, node_positions)
         self._draw_measured_qubits(painter, node_positions)
         self._draw_inflight_qubits(painter, qubit_positions)
         self._draw_inflight_packets(painter, node_positions)
         self._draw_inflight_cbits(painter, node_positions)
         self._draw_entanglement(painter, qubit_positions)
-        if self._legend_visible:
+        painter.resetTransform()
+        if self._legend_visible and self._view_moved():
             self._draw_legend(painter)
         self._draw_event_overlay(painter)
+        self._draw_view_hint(painter, view.m11())
         self._qubit_positions_cache = qubit_positions
         self._node_positions_cache = node_positions
+        self._view = view
+
+    def _static_layer(self, positions: dict[str, QPointF], view: QTransform) -> QPixmap:
+        """Return the pixmap of everything that does not change during playback.
+
+        It is painted again only when its inputs change: the size of the
+        widget, the color theme, the topology, the legend / label toggles,
+        or the view.  The legend is part of it as long as the view is the
+        fitted one, in which no node comes under the legend; once the user
+        zooms or moves the view, ``paintEvent`` draws the legend last.
+        """
+        ratio = self.devicePixelRatioF()
+        key = (
+            self.width(),
+            self.height(),
+            ratio,
+            is_dark(),
+            self._legend_visible,
+            self._show_node_labels,
+            self._zoom,
+            self._pan.x(),
+            self._pan.y(),
+            tuple((label, pos.x(), pos.y()) for label, pos in positions.items()),
+            tuple((c.from_node, c.to_node, c.kind) for c in self.state_manager.channels),
+        )
+        if self._static_pixmap is None or key != self._static_key:
+            pixmap = QPixmap(round(self.width() * ratio), round(self.height() * ratio))
+            pixmap.setDevicePixelRatio(ratio)
+            pixmap.fill(Theme.BG_DARK)
+            painter = QPainter(pixmap)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setWorldTransform(view)
+            self._draw_channels(painter, positions)
+            self._draw_nodes(painter, positions)
+            painter.resetTransform()
+            if self._legend_visible and not self._view_moved():
+                self._draw_legend(painter)
+            painter.end()
+            self._static_pixmap, self._static_key = pixmap, key
+        return self._static_pixmap
+
+    def _live_by_node(self) -> tuple[dict[str | None, list[str]], dict[str | None, list[str]]]:
+        """Group the live qubits and classical bits at rest by host node, in creation order."""
+        qubits: dict[str | None, list[str]] = {}
+        cbits: dict[str | None, list[str]] = {}
+        snap = self._snap
+        if snap is None:
+            return qubits, cbits
+        records, inflight = snap.qubits, self.inflight_qubits
+        for label in snap.live_qubits:
+            if label not in inflight:
+                qubits.setdefault(records[label].node, []).append(label)
+        records, inflight = snap.cbits, self.inflight_cbits
+        for label in snap.live_cbits:
+            if label not in inflight:
+                cbits.setdefault(records[label].node, []).append(label)
+        return qubits, cbits
+
+    def _in_flight(self, event_type: str) -> list[dict]:
+        """Return the transfers of *event_type* whose window contains the current time.
+
+        The transfers are sorted by departure once per trace; the ones in
+        flight are then found by binary search, instead of testing every
+        transfer of the trace at every frame.  File order is preserved.
+        """
+        events = self._events_of(event_type)
+        index = self._transit_index.get(event_type)
+        if index is None or index[0] is not events:
+            order = sorted(range(len(events)), key=lambda i: events[i].get("t0_ns", 0))
+            starts = [events[i].get("t0_ns", 0) for i in order]
+            longest = max((events[i].get("t1_ns", 0) - events[i].get("t0_ns", 0) for i in order), default=0)
+            index = (events, order, starts, longest)
+            self._transit_index[event_type] = index
+        _, order, starts, longest = index
+        t = self.current_time
+        lo = bisect.bisect_left(starts, t - longest)
+        hi = bisect.bisect_right(starts, t)
+        active = [i for i in order[lo:hi] if events[i].get("t0_ns", 0) <= t < events[i].get("t1_ns", 0)]
+        active.sort()
+        return [events[i] for i in active]
 
     def _draw_empty_state(self, painter: QPainter):
         painter.setPen(QPen(Theme.TEXT_MUTED))
@@ -207,14 +510,18 @@ class NetworkCanvas(QWidget):
         painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Load a simulation file to begin")
 
     def _calculate_positions(self) -> dict[str, QPointF]:
-        """Compute screen centre coordinates for each node.
+        """Compute the center coordinates of each node, in the coordinates of the network.
 
         Nodes with explicit (x, y) percentages from ``createNode`` events
         are placed using those percentages relative to the layout area.
-        All other nodes are arranged on a circle centred on the widget.
+        All other nodes are arranged on a circle centered on the widget.
 
         When the legend is visible, the layout area is inset from the left by
         ``LEGEND_RESERVE`` so that nodes never render underneath the legend panel.
+
+        The layout is computed for a canvas as large as the widget divided
+        by the scale of the fitted view, which the view transform brings
+        back to the size of the widget.  At scale 1 the two coincide.
 
         @returns  ``{node_label: QPointF}`` for every node in
                   ``state_manager.nodes``.
@@ -224,17 +531,24 @@ class NetworkCanvas(QWidget):
         if not nodes:
             return positions
         left_reserve = self.LEGEND_RESERVE if self._legend_visible else 0
-        width = self.width() - 2 * self.LAYOUT_MARGIN_X - left_reserve
-        height = self.height() - 2 * self.LAYOUT_MARGIN_Y
+        scale = self._fit_scale()
+        canvas_width = left_reserve + (self.width() - left_reserve) / scale
+        canvas_height = self.height() / scale
+        width = canvas_width - 2 * self.LAYOUT_MARGIN_X - left_reserve
+        height = canvas_height - 2 * self.LAYOUT_MARGIN_Y
         num_nodes = len(nodes)
+        arranged = self._arranged_fractions() if self._arranged else None
         for idx, (label, node) in enumerate(nodes):
-            if node.has_explicit_position:
+            if arranged is not None:
+                x = self.LAYOUT_MARGIN_X + left_reserve + width * arranged[idx][0]
+                y = self.LAYOUT_MARGIN_Y + height * arranged[idx][1]
+            elif node.has_explicit_position:
                 x = self.LAYOUT_MARGIN_X + left_reserve + width * (node.x_pct / 100)
                 y = self.LAYOUT_MARGIN_Y + height * (node.y_pct / 100)
             else:
                 angle = (2 * math.pi * idx / num_nodes) - math.pi / 2
-                x = self.width() / 2 + left_reserve / 2 + (width / 2.5) * math.cos(angle)
-                y = self.height() / 2 + (height / 2.5) * math.sin(angle)
+                x = canvas_width / 2 + left_reserve / 2 + (width / 2.5) * math.cos(angle)
+                y = canvas_height / 2 + (height / 2.5) * math.sin(angle)
             positions[label] = QPointF(x, y)
         return positions
 
@@ -247,7 +561,7 @@ class NetworkCanvas(QWidget):
         slip through here are silently discarded.
 
         @param painter    Active ``QPainter`` for the canvas widget.
-        @param positions  Mapping of node label to widget-space centre point.
+        @param positions  Mapping of node label to widget-space center point.
         """
         channel_pairs: dict[tuple, dict] = {}
         for channel in self.state_manager.channels:
@@ -328,39 +642,99 @@ class NetworkCanvas(QWidget):
                 painter.drawLine(qubit_positions[qubit1], qubit_positions[qubit2])
         painter.setOpacity(1.0)
 
-    def _draw_lost_qubits(self, painter: QPainter, positions: dict[str, QPointF]):
-        if not self.lost_qubits:
-            return
-        loss_by_node: dict[str, list[str]] = {}
-        snap_qubits = self._snap.qubits if self._snap else {}
-        for label in self.lost_qubits:
-            qubit = snap_qubits.get(label)
-            if qubit and qubit.node and qubit.node in positions:
-                loss_by_node.setdefault(qubit.node, []).append(label)
+    def _marker_positions(self, center_x: float, y: float, num: int) -> list[QPointF]:
+        spacing = min(18, (self.NODE_WIDTH - 30) / max(num, 1))
+        start_x = center_x - (num - 1) * spacing / 2
+        return [QPointF(start_x + i * spacing, y) for i in range(num)]
 
-        fill = QColor(Theme.QUBIT_LOST)
+    def _paint_markers(self, painter: QPainter, kind: int, points: list[QPointF]) -> None:
+        """Paint one marker per point: crossed circles (kind 0, lost) or ticked circles (kind 1, measured)."""
+        color = Theme.QUBIT_MEASURED if kind else Theme.QUBIT_LOST
+        fill = QColor(color)
         fill.setAlpha(200)
-        cross_pen = QPen(QColor(Theme.QUBIT_LOST).darker(140), 1.5)
+        mark_pen = QPen(QColor(color).darker(120 if kind else 140), 1.5)
         r = self.QUBIT_RADIUS - 2
-
-        for node_label, lost_labels in loss_by_node.items():
-            center = positions[node_label]
-            num = len(lost_labels)
-            spacing = min(18, (self.NODE_WIDTH - 30) / max(num, 1))
-            start_x = center.x() - (num - 1) * spacing / 2
-            y = center.y() + self.NODE_HEIGHT / 2 + r + 6
-            for i in range(num):
-                pos = QPointF(start_x + i * spacing, y)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QBrush(fill))
-                painter.drawEllipse(pos, r, r)
-                d = r * 0.55
-                painter.setPen(cross_pen)
+        d = r * 0.55
+        for pos in points:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(fill))
+            painter.drawEllipse(pos, r, r)
+            painter.setPen(mark_pen)
+            if kind:
+                painter.drawLine(
+                    QPointF(pos.x() - r * 0.45, pos.y()), QPointF(pos.x() - r * 0.1, pos.y() + r * 0.45)
+                )
+                painter.drawLine(
+                    QPointF(pos.x() - r * 0.1, pos.y() + r * 0.45), QPointF(pos.x() + r * 0.5, pos.y() - r * 0.4)
+                )
+            else:
                 painter.drawLine(QPointF(pos.x() - d, pos.y() - d), QPointF(pos.x() + d, pos.y() + d))
                 painter.drawLine(QPointF(pos.x() + d, pos.y() - d), QPointF(pos.x() - d, pos.y() + d))
 
+    def _full_marker_row(self, kind: int, scale: float) -> QPixmap:
+        """Return the picture of a full row of ``MARKER_CAP`` markers, painted once per kind, theme and scale."""
+        ratio = self.devicePixelRatioF()
+        key = (kind, is_dark(), ratio, scale)
+        sprite = self._marker_sprites.get(key)
+        if sprite is None:
+            if len(self._marker_sprites) >= 8:
+                self._marker_sprites.clear()
+            height = 2 * (self.QUBIT_RADIUS - 2) + 4
+            sprite = QPixmap(max(1, round(self.NODE_WIDTH * scale * ratio)), max(1, round(height * scale * ratio)))
+            sprite.setDevicePixelRatio(ratio)
+            sprite.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(sprite)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.scale(scale, scale)
+            self._paint_markers(
+                painter, kind, self._marker_positions(self.NODE_WIDTH / 2, height / 2, self.MARKER_CAP)
+            )
+            painter.end()
+            self._marker_sprites[key] = sprite
+        return sprite
+
+    def _draw_markers(self, painter: QPainter, positions: dict[str, QPointF], counts, kind: int) -> None:
+        """Render the markers of one kind below every node that has some.
+
+        A node shows one marker per qubit up to ``MARKER_CAP``, as many as
+        the row can show apart.  Beyond that the row is full: it is drawn
+        from a picture painted once, and the number is written next to it.
+        A long trace therefore does not pile up thousands of overlapping
+        markers under a node, nor spend the frame drawing them.
+
+        @param counts  Number of qubits per node (node -> count).
+        @param kind    0 for the lost qubits, 1 for the measured ones, one row below.
+        """
+        if not counts:
+            return
+        r = self.QUBIT_RADIUS - 2
+        row_height = r * 2 + 4
+        for node_label, count in counts.items():
+            center = positions.get(node_label)
+            if center is None:
+                continue
+            y = center.y() + self.NODE_HEIGHT / 2 + r + 6 + kind * row_height
+            if count < self.MARKER_CAP:
+                self._paint_markers(painter, kind, self._marker_positions(center.x(), y, count))
+                continue
+            view = painter.worldTransform()
+            corner = view.map(QPointF(center.x() - self.NODE_WIDTH / 2, y - row_height / 2))
+            painter.setWorldMatrixEnabled(False)
+            painter.drawPixmap(
+                QPointF(round(corner.x()), round(corner.y())), self._full_marker_row(kind, view.m11())
+            )
+            painter.setWorldMatrixEnabled(True)
+            if count > self.MARKER_CAP:
+                painter.setPen(QPen(Theme.TEXT_SECONDARY))
+                painter.setFont(QFont(ui_font_family(), 8))
+                painter.drawText(QPointF(center.x() + self.NODE_WIDTH / 2 - 8, y + 4), f"\u00d7{count}")
+
+    def _draw_lost_qubits(self, painter: QPainter, positions: dict[str, QPointF]):
+        """Render the lost qubits as crossed circles below the node that last hosted them."""
+        self._draw_markers(painter, positions, self._snap.lost_per_node if self._snap else {}, 0)
+
     def _draw_measured_qubits(self, painter: QPainter, positions: dict[str, QPointF]):
-        """Render all measured qubits as gray circles below their node.
+        """Render the measured qubits as gray circles below their node.
 
         Drawn whether or not a ``removeQubit`` event also fired, so a measurement
         always leaves a marker distinct from the lost-qubit cross.
@@ -368,39 +742,7 @@ class NetworkCanvas(QWidget):
         @param painter    Active ``QPainter``.
         @param positions  Node screen positions from ``_calculate_positions()``.
         """
-        measured = set(self._snap.measured_qubits) if self._snap else set()
-        if not measured:
-            return
-        by_node: dict[str, list[str]] = {}
-        for label in measured:
-            qubit = self._snap.qubits.get(label)
-            if qubit and qubit.node and qubit.node in positions:
-                by_node.setdefault(qubit.node, []).append(label)
-
-        fill = QColor(Theme.QUBIT_MEASURED)
-        fill.setAlpha(200)
-        tick_pen = QPen(QColor(Theme.QUBIT_MEASURED).darker(120), 1.5)
-        r = self.QUBIT_RADIUS - 2
-
-        for node_label, labels in by_node.items():
-            center = positions[node_label]
-            num = len(labels)
-            spacing = min(18, (self.NODE_WIDTH - 30) / max(num, 1))
-            # Measured qubits appear one row below lost qubits
-            start_x = center.x() - (num - 1) * spacing / 2
-            y = center.y() + self.NODE_HEIGHT / 2 + r + 6 + (r * 2 + 4)
-            for i in range(num):
-                pos = QPointF(start_x + i * spacing, y)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QBrush(fill))
-                painter.drawEllipse(pos, r, r)
-                painter.setPen(tick_pen)
-                painter.drawLine(
-                    QPointF(pos.x() - r * 0.45, pos.y()), QPointF(pos.x() - r * 0.1, pos.y() + r * 0.45)
-                )
-                painter.drawLine(
-                    QPointF(pos.x() - r * 0.1, pos.y() + r * 0.45), QPointF(pos.x() + r * 0.5, pos.y() - r * 0.4)
-                )
+        self._draw_markers(painter, positions, self._snap.measured_per_node if self._snap else {}, 1)
 
     @staticmethod
     def _draw_soft_shadow(painter: QPainter, rect: QRectF, radius: float):
@@ -424,12 +766,13 @@ class NetworkCanvas(QWidget):
     def _draw_nodes(self, painter: QPainter, positions: dict[str, QPointF]):
         """Render each network node as a rounded card.
 
-        Draws qubits and classical bits stacked beneath the node box via
-        ``_draw_node_qubits`` and ``_draw_node_cbits``.  Node labels are
-        elided to fit the node width when ``_show_node_labels`` is set.
+        Part of the static layer: the qubits and classical bits of the node
+        are drawn on top of it at every frame, by ``_draw_node_qubits`` and
+        ``_draw_node_cbits``.  Node labels are elided to fit the node width
+        when ``_show_node_labels`` is set.
 
         @param painter    Active ``QPainter`` for the canvas widget.
-        @param positions  Mapping of node label to widget-space centre point.
+        @param positions  Mapping of node label to widget-space center point.
         """
         radius = 12
         for label, pos in positions.items():
@@ -446,31 +789,9 @@ class NetworkCanvas(QWidget):
                 fm = QFontMetrics(painter.font())
                 elided = fm.elidedText(label, Qt.TextElideMode.ElideRight, int(self.NODE_WIDTH - 12))
                 painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, elided)
-            self._draw_node_qubits(painter, label, pos)
-            self._draw_node_cbits(painter, label, pos)
 
-    def _get_live_qubit_label_set(self) -> set[str]:
-        """Return the set of qubit labels that are alive (neither measured nor removed).
-
-        @returns  Live qubit labels from the current snapshot.
-        """
-        return set(self._snap.live_qubit_labels) if self._snap else set()
-
-    def _get_live_cbit_label_set(self) -> set[str]:
-        """Return the set of classical bit labels that are not yet removed."""
-        if self._snap is None:
-            return set()
-        return {label for label in self._snap.cbits if label not in self.removed_cbits}
-
-    def _get_node_qubit_positions(
-        self, node_label: str, center: QPointF, live_labels: set[str]
-    ) -> dict[str, QPointF]:
-        snap_qubits = self._snap.qubits if self._snap else {}
-        qubits = [
-            label
-            for label, qubit in snap_qubits.items()
-            if qubit.node == node_label and label in live_labels and label not in self.inflight_qubits
-        ]
+    def _get_node_qubit_positions(self, center: QPointF, qubits: list[str]) -> dict[str, QPointF]:
+        """Return screen positions for the live qubits at rest at a node, given in creation order."""
         if not qubits:
             return {}
         num_qubits = len(qubits)
@@ -479,16 +800,8 @@ class NetworkCanvas(QWidget):
         y = center.y() + self.NODE_HEIGHT / 2 - 16
         return {qubit_label: QPointF(start_x + index * spacing, y) for index, qubit_label in enumerate(qubits)}
 
-    def _get_node_cbit_positions(
-        self, node_label: str, center: QPointF, live_labels: set[str]
-    ) -> dict[str, QPointF]:
-        """Return screen positions for classical bits stored at *node_label*."""
-        snap_cbits = self._snap.cbits if self._snap else {}
-        cbits = [
-            label
-            for label, cbit in snap_cbits.items()
-            if cbit.node == node_label and label in live_labels and label not in self.inflight_cbits
-        ]
+    def _get_node_cbit_positions(self, center: QPointF, cbits: list[str]) -> dict[str, QPointF]:
+        """Return screen positions for the classical bits at rest at a node, given in creation order."""
         if not cbits:
             return {}
         num_cbits = len(cbits)
@@ -498,14 +811,14 @@ class NetworkCanvas(QWidget):
         y = center.y() + self.NODE_HEIGHT / 2 - 4
         return {cbit_label: QPointF(start_x + index * spacing, y) for index, cbit_label in enumerate(cbits)}
 
-    def _draw_node_cbits(self, painter: QPainter, node_label: str, center: QPointF):
-        """Render classical bits stored at *node_label* as small squares."""
-        cbit_positions = self._get_node_cbit_positions(node_label, center, self._get_live_cbit_label_set())
+    def _draw_node_cbits(self, painter: QPainter, center: QPointF, cbits: list[str]):
+        """Render the classical bits stored at the node centered on *center* as small squares."""
+        cbit_positions = self._get_node_cbit_positions(center, cbits)
         if not cbit_positions:
             return
         half = 5  # half-side of the classical-bit square
-        for _cbit_label, pos in cbit_positions.items():
-            color = QColor(Theme.CBIT)
+        color = QColor(Theme.CBIT)
+        for pos in cbit_positions.values():
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(15, 23, 42, 40))
             painter.drawRoundedRect(QRectF(pos.x() - half, pos.y() - half + 1.0, half * 2, half * 2), 2, 2)
@@ -513,9 +826,9 @@ class NetworkCanvas(QWidget):
             painter.setBrush(QBrush(color))
             painter.drawRoundedRect(QRectF(pos.x() - half, pos.y() - half, half * 2, half * 2), 2, 2)
 
-    def _draw_node_qubits(self, painter: QPainter, node_label: str, center: QPointF):
-        """Render qubits stored at *node_label* as small circles."""
-        qubit_positions = self._get_node_qubit_positions(node_label, center, self._get_live_qubit_label_set())
+    def _draw_node_qubits(self, painter: QPainter, center: QPointF, qubits: list[str]):
+        """Render the qubits stored at the node centered on *center* as small circles."""
+        qubit_positions = self._get_node_qubit_positions(center, qubits)
         if not qubit_positions:
             return
         for qubit_label, pos in qubit_positions.items():
@@ -544,11 +857,9 @@ class NetworkCanvas(QWidget):
 
     def _draw_inflight_cbits(self, painter: QPainter, positions: dict[str, QPointF]):
         """Animate in-flight cbits as classical packet diamonds."""
-        for event in self._events_of("sendCbit"):
+        for event in self._in_flight("sendCbit"):
             t0 = event.get("t0_ns", 0)
             t1 = event.get("t1_ns", 0)
-            if not (t0 <= self.current_time < t1):
-                continue
             from_node = event.get("from")
             to_node = event.get("to")
             if from_node not in positions or to_node not in positions:
@@ -572,18 +883,17 @@ class NetworkCanvas(QWidget):
             painter.setBrush(QBrush(QColor(Theme.PACKET_CLASSICAL)))
             painter.drawPath(_diamond_path(x, y, 7))
 
-    def _get_qubit_positions(self, positions: dict[str, QPointF]) -> dict[str, QPointF]:
-        """Return screen positions for all qubits, including in-flight ones."""
+    def _get_qubit_positions(
+        self, positions: dict[str, QPointF], qubits_by_node: dict[str | None, list[str]]
+    ) -> dict[str, QPointF]:
+        """Return screen positions for all live qubits, including in-flight ones."""
         qubit_positions = {}
-        live_labels = self._get_live_qubit_label_set()
         for node_label, center in positions.items():
-            qubit_positions.update(self._get_node_qubit_positions(node_label, center, live_labels))
+            qubit_positions.update(self._get_node_qubit_positions(center, qubits_by_node.get(node_label, ())))
 
-        for event in self._events_of("sendQubit"):
+        for event in self._in_flight("sendQubit"):
             t0 = event.get("t0_ns", 0)
             t1 = event.get("t1_ns", 0)
-            if not (t0 <= self.current_time < t1):
-                continue
             qubit_label = event.get("bit")
             from_node = event.get("from")
             to_node = event.get("to")
@@ -615,12 +925,15 @@ class NetworkCanvas(QWidget):
         color is determined by the qubit's semantic state (product vs.
         entangled) as defined by the active color palette.
 
+        The qubits are drawn in label order, so that overlapping ones are
+        stacked the same way at every run.
+
         @param painter         Active ``QPainter``.
         @param qubit_positions Screen positions returned by
                                ``_get_qubit_positions()``, which places every
                                in-flight qubit on its channel lane.
         """
-        for qubit_label in self.inflight_qubits:
+        for qubit_label in sorted(self.inflight_qubits):
             pos = qubit_positions.get(qubit_label)
             if pos is None:
                 continue
@@ -638,13 +951,11 @@ class NetworkCanvas(QWidget):
         simulation time.
 
         @param painter    Active ``QPainter`` for the canvas widget.
-        @param positions  Mapping of node label to widget-space centre point.
+        @param positions  Mapping of node label to widget-space center point.
         """
-        for event in self._events_of("sendPacket"):
+        for event in self._in_flight("sendPacket"):
             t0 = event.get("t0_ns", 0)
             t1 = event.get("t1_ns", 0)
-            if not (t0 <= self.current_time < t1):
-                continue
             from_node = event.get("from")
             to_node = event.get("to")
             label = event.get("label", "")
@@ -694,7 +1005,7 @@ class NetworkCanvas(QWidget):
     def _draw_legend(self, painter: QPainter):
         """Render a grouped color-legend card in the bottom-left corner.
 
-        Entries are organised into categories separated by hairline spacing.
+        Entries are organized into categories separated by hairline spacing.
         Each row pairs a graphical icon with a text label; the icon style
         matches what is rendered on the canvas so the legend stays consistent.
         """
@@ -909,11 +1220,35 @@ class NetworkCanvas(QWidget):
 
         painter.restore()
 
+    def _draw_view_hint(self, painter: QPainter, scale: float):
+        """Write the scale of the network and how to change it, in the top-right corner.
+
+        Nothing is written while the network is shown at its natural size
+        in the fitted view.
+        """
+        if not self._hint_visible or (scale == 1.0 and not self._view_moved()):
+            return
+        text = f"{round(scale * 100)}%   scroll: zoom   drag: move   double-click: fit"
+        font = QFont(ui_font_family(), 9)
+        metrics = QFontMetrics(font)
+        panel = QRectF(0, 8, metrics.horizontalAdvance(text) + 16, metrics.height() + 6)
+        panel.moveRight(self.width() - 10)
+        bg = QColor(Theme.BG_MEDIUM)
+        bg.setAlpha(220)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(bg))
+        painter.drawRoundedRect(panel, 6, 6)
+        painter.setPen(QPen(Theme.TEXT_MUTED))
+        painter.setFont(font)
+        painter.drawText(panel, Qt.AlignmentFlag.AlignCenter, text)
+
     def apply_theme(self):
         """Repaint the canvas with the currently active color palette.
 
         Call after ``toggle_dark()`` to reflect palette changes.
         """
+        self._static_pixmap = None
+        self._marker_sprites.clear()
         self.update()
 
 

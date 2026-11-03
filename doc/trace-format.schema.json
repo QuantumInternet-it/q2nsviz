@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/QuantumInternet-it/q2nsviz/blob/main/doc/trace-format.schema.json",
+  "title": "Q2NSViz trace event, format version 2",
+  "description": "One event of a trace: a line of an NDJSON trace, or an element of a JSON-array trace. Fields and event types not listed here are allowed and ignored by the replay.",
+  "type": "object",
+  "required": ["type"],
+  "properties": {
+    "type": {"type": "string", "minLength": 1}
+  },
+  "allOf": [
+    {"if": {"properties": {"type": {"const": "traceFormat"}}}, "then": {"$ref": "#/$defs/traceFormat"}},
+    {"if": {"properties": {"type": {"const": "createNode"}}}, "then": {"$ref": "#/$defs/createNode"}},
+    {"if": {"properties": {"type": {"const": "createChannel"}}}, "then": {"$ref": "#/$defs/createChannel"}},
+    {"if": {"properties": {"type": {"const": "createQubit"}}}, "then": {"$ref": "#/$defs/createBit"}},
+    {"if": {"properties": {"type": {"const": "createCbit"}}}, "then": {"$ref": "#/$defs/createBit"}},
+    {"if": {"properties": {"type": {"const": "entangle"}}}, "then": {"$ref": "#/$defs/entangle"}},
+    {"if": {"properties": {"type": {"const": "measure"}}}, "then": {"$ref": "#/$defs/measure"}},
+    {"if": {"properties": {"type": {"const": "graphMeasure"}}}, "then": {"$ref": "#/$defs/graphMeasure"}},
+    {"if": {"properties": {"type": {"const": "sendQubit"}}}, "then": {"$ref": "#/$defs/sendBit"}},
+    {"if": {"properties": {"type": {"const": "sendCbit"}}}, "then": {"$ref": "#/$defs/sendBit"}},
+    {"if": {"properties": {"type": {"const": "sendPacket"}}}, "then": {"$ref": "#/$defs/sendPacket"}},
+    {"if": {"properties": {"type": {"const": "removeQubit"}}}, "then": {"$ref": "#/$defs/removeQubit"}},
+    {"if": {"properties": {"type": {"const": "removeCbit"}}}, "then": {"$ref": "#/$defs/removeCbit"}},
+    {"if": {"properties": {"type": {"const": "traceText"}}}, "then": {"$ref": "#/$defs/traceText"}}
+  ],
+  "$defs": {
+    "time": {"type": "integer", "minimum": 0},
+    "label": {"type": "string", "minLength": 1},
+    "position": {"type": "number", "minimum": 0, "maximum": 100},
+    "traceFormat": {
+      "required": ["version"],
+      "properties": {"version": {"type": "integer", "minimum": 2}}
+    },
+    "createNode": {
+      "required": ["t_ns", "label"],
+      "properties": {
+        "t_ns": {"$ref": "#/$defs/time"},
+        "label": {"$ref": "#/$defs/label"},
+        "x": {"$ref": "#/$defs/position"},
+        "y": {"$ref": "#/$defs/position"}
+      },
+      "dependentRequired": {"x": ["y"], "y": ["x"]}
+    },
+    "createChannel": {
+      "required": ["t_ns", "from", "to", "kind"],
+      "properties": {
+        "t_ns": {"$ref": "#/$defs/time"},
+        "from": {"$ref": "#/$defs/label"},
+        "to": {"$ref": "#/$defs/label"},
+        "kind": {"type": "string", "examples": ["quantum", "classical"]}
+      }
+    },
+    "createBit": {
+      "required": ["t_ns", "label", "node"],
+      "properties": {
+        "t_ns": {"$ref": "#/$defs/time"},
+        "label": {"$ref": "#/$defs/label"},
+        "node": {"$ref": "#/$defs/label"}
+      }
+    },
+    "entangle": {
+      "required": ["t_ns", "bits"],
+      "properties": {
+        "t_ns": {"$ref": "#/$defs/time"},
+        "duration_ns": {"$ref": "#/$defs/time"},
+        "bits": {"type": "array", "items": {"$ref": "#/$defs/label"}, "minItems": 2}
+      }
+    },
+    "measure": {
+      "required": ["t_ns", "bit", "base"],
+      "properties": {
+        "t_ns": {"$ref": "#/$defs/time"},
+        "duration_ns": {"$ref": "#/$defs/time"},
+        "bit": {"$ref": "#/$defs/label"},
+        "base": {"type": "string"}
+      }
+    },
+    "graphMeasure": {
+      "required": ["t_ns", "bit", "base"],
+      "properties": {
+        "t_ns": {"$ref": "#/$defs/time"},
+        "duration_ns": {"$ref": "#/$defs/time"},
+        "bit": {"$ref": "#/$defs/label"},
+        "base": {"type": "string", "pattern": "^[XYZxyz]$"},
+        "supportNode": {"$ref": "#/$defs/label"}
+      }
+    },
+    "sendBit": {
+      "required": ["t0_ns", "t1_ns", "bit", "from", "to"],
+      "properties": {
+        "t0_ns": {"$ref": "#/$defs/time"},
+        "t1_ns": {"$ref": "#/$defs/time"},
+        "bit": {"$ref": "#/$defs/label"},
+        "from": {"$ref": "#/$defs/label"},
+        "to": {"$ref": "#/$defs/label"}
+      }
+    },
+    "sendPacket": {
+      "required": ["t0_ns", "t1_ns", "from", "to", "label"],
+      "properties": {
+        "t0_ns": {"$ref": "#/$defs/time"},
+        "t1_ns": {"$ref": "#/$defs/time"},
+        "from": {"$ref": "#/$defs/label"},
+        "to": {"$ref": "#/$defs/label"},
+        "label": {"type": "string"},
+        "protocol": {"type": "string", "examples": ["tcp", "udp"]}
+      }
+    },
+    "removeQubit": {
+      "required": ["t_ns", "bit"],
+      "properties": {
+        "t_ns": {"$ref": "#/$defs/time"},
+        "bit": {"$ref": "#/$defs/label"},
+        "reason": {"type": "string", "examples": ["discarded", "lost"]}
+      }
+    },
+    "removeCbit": {
+      "required": ["t_ns", "bit"],
+      "properties": {
+        "t_ns": {"$ref": "#/$defs/time"},
+        "bit": {"$ref": "#/$defs/label"}
+      }
+    },
+    "traceText": {
+      "required": ["t_ns", "text"],
+      "properties": {
+        "t_ns": {"$ref": "#/$defs/time"},
+        "text": {"type": "string"},
+        "node": {"$ref": "#/$defs/label"}
+      }
+    }
+  }
+}

@@ -6,15 +6,19 @@
 # -----------------------------------------------------------------------------
 
 import bisect
+import itertools
 import json
 import logging
+import sys
 from collections import defaultdict
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator, Mapping, Set
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+_NEVER = sys.maxsize
 
 
 # ---------------------------------------------------------------------------
@@ -91,29 +95,230 @@ class ClassicalBit:
 
 @dataclass
 class _StateSnapshot:
-    """Full replay state captured at one checkpoint of the action stream.
+    """Replay state captured at one checkpoint of the action stream.
 
     Produced by ``_build_checkpoints()`` and consumed by ``snapshot_at()``,
     which restores the nearest checkpoint at or before the requested time
-    and replays the remaining actions.  Containers are stored as copies so
-    a restore cannot corrupt the stored snapshot.  Operation-window sets
-    (inflight, gate, measuring) are stored as reference counters so that
-    overlapping windows on the same label survive a restore-and-continue.
+    and replays the remaining actions.  Only the part of the state that can
+    shrink is stored here -- the entanglement graph, the live qubits and
+    classical bits, the marker counts and the operation windows -- so a
+    checkpoint is as large as the live state, not as the history of the
+    trace.  Everything that only accumulates (the qubits ever created, the
+    measured and removed ones, ...) is recorded once per trace and read
+    through the replay position; see ``SimulationStateManager._build_history()``.
+    Containers are stored as copies so a restore cannot corrupt the stored
+    snapshot.  Operation-window sets (inflight, gate, measuring) are stored
+    as reference counters so that overlapping windows on the same label
+    survive a restore-and-continue.
     @ingroup q2nsviz_engine
     """
 
-    qubits: dict[str, Qubit]
-    cbits: dict[str, ClassicalBit]
     ent_graph: dict[str, frozenset[str]]
-    measured_qubits: frozenset[str]
-    removed_qubits: frozenset[str]
-    discarded_qubits: frozenset[str]
-    removed_cbits: frozenset[str]
+    live_qubits: tuple[str, ...]
+    live_cbits: tuple[str, ...]
+    measured_per_node: dict[str, int]
+    lost_per_node: dict[str, int]
+    qubits_per_node: dict[str, int]
     inflight_qubits: dict[str, int]
     inflight_cbits: dict[str, int]
     gate_qubits: dict[str, int]
     measuring_qubits: dict[str, int]
     graph_measuring_qubits: dict[str, int]
+
+
+@dataclass
+class _ReferenceState:
+    """Plain containers filled by the from-scratch reference replay."""
+
+    qubits: dict[str, "Qubit"] = field(default_factory=dict)
+    cbits: dict[str, "ClassicalBit"] = field(default_factory=dict)
+    measured_qubits: set[str] = field(default_factory=set)
+    removed_qubits: set[str] = field(default_factory=set)
+    discarded_qubits: set[str] = field(default_factory=set)
+    removed_cbits: set[str] = field(default_factory=set)
+
+
+# ---------------------------------------------------------------------------
+# Read-only views of the history of a trace at one replay position
+# ---------------------------------------------------------------------------
+
+
+class _FrozenSetLike(Set):
+    """Read-only set that answers like the ``frozenset`` it stands for.
+
+    Operators, comparisons, ``len()``, membership and iteration come from
+    ``collections.abc.Set``; the named methods of ``frozenset``, hashing,
+    copying and pickling are added here, each through the plain
+    ``frozenset`` of the same labels.
+    """
+
+    __slots__ = ()
+
+    @classmethod
+    def _from_iterable(cls, iterable: Iterable[str]) -> frozenset[str]:
+        return frozenset(iterable)
+
+    def copy(self) -> frozenset[str]:
+        return frozenset(self)
+
+    def union(self, *others: Iterable[str]) -> frozenset[str]:
+        return frozenset(self).union(*others)
+
+    def intersection(self, *others: Iterable[str]) -> frozenset[str]:
+        return frozenset(self).intersection(*others)
+
+    def difference(self, *others: Iterable[str]) -> frozenset[str]:
+        return frozenset(self).difference(*others)
+
+    def symmetric_difference(self, other: Iterable[str]) -> frozenset[str]:
+        return frozenset(self).symmetric_difference(other)
+
+    def issubset(self, other: Iterable[str]) -> bool:
+        return frozenset(self).issubset(other)
+
+    def issuperset(self, other: Iterable[str]) -> bool:
+        return frozenset(self).issuperset(other)
+
+    def __hash__(self) -> int:
+        return hash(frozenset(self))
+
+    def __reduce__(self):
+        return (frozenset, (tuple(self),))
+
+    def __repr__(self) -> str:
+        return repr(frozenset(self))
+
+
+class _LabelsBefore(_FrozenSetLike):
+    """Read-only set of the labels first recorded before a replay position."""
+
+    __slots__ = ("_first", "_n", "_order", "_pos")
+
+    def __init__(self, order: list[str], firsts: list[int], first: dict[str, int], pos: int):
+        self._order = order
+        self._first = first
+        self._pos = pos
+        self._n = bisect.bisect_left(firsts, pos)
+
+    def __contains__(self, label: object) -> bool:
+        try:
+            return self._first[label] < self._pos
+        except (KeyError, TypeError):
+            return False
+
+    def __iter__(self) -> Iterator[str]:
+        return itertools.islice(self._order, self._n)
+
+    def __len__(self) -> int:
+        return self._n
+
+
+class _LostLabels(_FrozenSetLike):
+    """Read-only set of the lost qubits at a replay position.
+
+    A qubit is lost while it is removed and neither measured nor discarded.
+    """
+
+    __slots__ = ("_d_first", "_m_first", "_n", "_pos", "_r_first", "_removed")
+
+    def __init__(
+        self,
+        removed: _LabelsBefore,
+        r_first: dict[str, int],
+        m_first: dict[str, int],
+        d_first: dict[str, int],
+        pos: int,
+        n: int,
+    ):
+        self._removed = removed
+        self._r_first = r_first
+        self._m_first = m_first
+        self._d_first = d_first
+        self._pos = pos
+        self._n = n
+
+    def __contains__(self, label: object) -> bool:
+        pos = self._pos
+        try:
+            return (
+                self._r_first[label] < pos
+                and self._m_first.get(label, _NEVER) >= pos
+                and self._d_first.get(label, _NEVER) >= pos
+            )
+        except (KeyError, TypeError):
+            return False
+
+    def __iter__(self) -> Iterator[str]:
+        pos, measured, discarded = self._pos, self._m_first, self._d_first
+        return (
+            label
+            for label in self._removed
+            if measured.get(label, _NEVER) >= pos and discarded.get(label, _NEVER) >= pos
+        )
+
+    def __len__(self) -> int:
+        return self._n
+
+
+class _RecordsBefore(Mapping):
+    """Read-only mapping of every label created before a replay position to its record.
+
+    The record (a ``Qubit`` or a ``ClassicalBit``) carries the host node at
+    that position, looked up in the list of the node changes of the label.
+    Iteration follows the creation order.
+    """
+
+    __slots__ = ("_first", "_n", "_node_at", "_nodes", "_order", "_pos", "_record")
+
+    def __init__(
+        self,
+        record: type,
+        order: list[str],
+        firsts: list[int],
+        first: dict[str, int],
+        node_at: dict[str, list[int]],
+        nodes: dict[str, list[str | None]],
+        pos: int,
+    ):
+        self._record = record
+        self._order = order
+        self._first = first
+        self._node_at = node_at
+        self._nodes = nodes
+        self._pos = pos
+        self._n = bisect.bisect_left(firsts, pos)
+
+    def __getitem__(self, label: str):
+        try:
+            created = self._first[label] < self._pos
+        except (KeyError, TypeError):
+            created = False
+        if not created:
+            raise KeyError(label)
+        changes = self._node_at[label]
+        last = bisect.bisect_left(changes, self._pos) - 1 if len(changes) > 1 else 0
+        return self._record(label=label, node=self._nodes[label][last])
+
+    def __contains__(self, label: object) -> bool:
+        try:
+            return self._first[label] < self._pos
+        except (KeyError, TypeError):
+            return False
+
+    def __iter__(self) -> Iterator[str]:
+        return itertools.islice(self._order, self._n)
+
+    def __len__(self) -> int:
+        return self._n
+
+    def copy(self) -> dict:
+        return dict(self)
+
+    def __reduce__(self):
+        return (dict, (list(self.items()),))
+
+    def __repr__(self) -> str:
+        return repr(dict(self))
 
 
 # ---------------------------------------------------------------------------
@@ -203,6 +408,15 @@ class Snapshot:
     views; advancing the manager afterwards never mutates an
     already-returned ``Snapshot``.
 
+    The fields that describe the live state (``ent_graph``,
+    ``entangled_states``, ``live_qubits``, the operation windows, ...) are
+    plain immutable containers.  The fields that describe the history of
+    the trace (``qubits``, ``cbits``, ``measured_qubits``,
+    ``removed_qubits``, ``discarded_qubits``, ``lost_qubits``,
+    ``removed_cbits``) are read-only mappings and sets: membership tests,
+    lookups and ``len()`` do not depend on the length of the trace, and
+    only iterating over them does.
+
     @param t_ns              Simulation timestamp this snapshot reflects.
     @param nodes             Node topology (label -> ``Node``), built once at load time.
     @param channels          Channel list, built once at load time.
@@ -217,6 +431,12 @@ class Snapshot:
     @param discarded_qubits  Qubits removed with ``reason == "discarded"``.
     @param lost_qubits       ``removed_qubits - measured_qubits - discarded_qubits``.
     @param live_qubit_labels Qubits neither measured nor removed.
+    @param live_qubits       The same qubits, in the order of their creation.
+    @param live_cbits        Classical bits not removed, in the order of their creation.
+    @param measured_per_node Number of measured qubits hosted at each node (node -> count;
+                             nodes with none are omitted).
+    @param lost_per_node     Number of lost qubits last hosted at each node, likewise.
+    @param qubits_per_node   Number of qubits hosted at each node and not removed, likewise.
     @param inflight_qubits   Qubits in transit inside a ``sendQubit`` window.
     @param inflight_cbits    Classical bits in transit inside a ``sendCbit`` window.
     @param gate_qubits       Qubits inside an ``entangle`` processing window
@@ -230,21 +450,26 @@ class Snapshot:
     t_ns: int
     nodes: dict[str, Node]
     channels: list[Channel]
-    qubits: dict[str, Qubit]
-    cbits: dict[str, ClassicalBit]
+    qubits: Mapping[str, Qubit]
+    cbits: Mapping[str, ClassicalBit]
     ent_graph: dict[str, frozenset[str]]
     entangled_states: dict[str, tuple[str, ...]]
-    measured_qubits: frozenset[str]
-    removed_qubits: frozenset[str]
-    discarded_qubits: frozenset[str]
-    lost_qubits: frozenset[str]
+    measured_qubits: Set[str]
+    removed_qubits: Set[str]
+    discarded_qubits: Set[str]
+    lost_qubits: Set[str]
     live_qubit_labels: frozenset[str]
     inflight_qubits: frozenset[str]
     inflight_cbits: frozenset[str]
     gate_qubits: frozenset[str]
     measuring_qubits: frozenset[str]
     graph_measuring_qubits: frozenset[str]
-    removed_cbits: frozenset[str]
+    removed_cbits: Set[str]
+    live_qubits: tuple[str, ...] = ()
+    live_cbits: tuple[str, ...] = ()
+    measured_per_node: Mapping[str, int] = field(default_factory=dict)
+    lost_per_node: Mapping[str, int] = field(default_factory=dict)
+    qubits_per_node: Mapping[str, int] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -271,6 +496,14 @@ class SimulationStateManager:
       empty results silently.
     - ``ent_graph`` is restored or advanced to the requested time on every
       ``snapshot_at()`` call.  Do not cache pointers to its contents.
+    - Only the live state is replayed and checkpointed: the entanglement
+      graph, the live qubits and classical bits, and the operation windows.
+      What only accumulates along a trace -- the qubits ever created, their
+      host nodes, the measured, removed and discarded ones -- is recorded
+      once at load time and read through the replay position.  A checkpoint
+      is therefore as large as the live state, and moving to a time *t*
+      costs a checkpoint restore plus at most ``checkpoint_interval``
+      actions, whatever the length of the trace.
     - The class is **not** thread-safe; all calls must originate from the
       Qt main thread.
 
@@ -284,25 +517,22 @@ class SimulationStateManager:
     @ingroup q2nsviz_engine
     """
 
-    # Actions replayed between stored checkpoints, bounds both the memory used
-    # by the checkpoint list and the replay cost of a backward jump.
-    _CHECKPOINT_INTERVAL = 256
-
-    def __init__(self):
+    def __init__(self, checkpoint_interval: int = 256):
         """Initialize all tracking collections to empty state.
 
         Call ``reset()`` to return to this state after loading events,
         or ``load_events()`` to populate from a parsed trace file.
+
+        @param checkpoint_interval  Actions replayed between two stored checkpoints.
+        @warning                    Raises ``ValueError`` if it is not a positive integer.
         """
+        if not isinstance(checkpoint_interval, int) or checkpoint_interval < 1:
+            raise ValueError(f"checkpoint_interval must be a positive integer, got {checkpoint_interval!r}")
+        self.checkpoint_interval = checkpoint_interval
+        self.validation_issues: list[str] = []
         self.nodes: dict[str, Node] = {}
         self.channels: list[Channel] = []
-        self.qubits: dict[str, Qubit] = {}
-        self.cbits: dict[str, ClassicalBit] = {}
         self.ent_graph: dict[str, set[str]] = defaultdict(set)
-        self.measured_qubits: set[str] = set()
-        self.removed_qubits: set[str] = set()
-        self.discarded_qubits: set[str] = set()
-        self.removed_cbits: set[str] = set()
         self.events: list[dict[str, Any]] = []
         self.events_by_type: dict[str, list[dict[str, Any]]] = {}
         self.log_events: list[dict[str, Any]] = []
@@ -320,9 +550,226 @@ class SimulationStateManager:
         self._win_gate: dict[str, int] = {}
         self._win_measuring: dict[str, int] = {}
         self._win_graph_measuring: dict[str, int] = {}
+        self._live_qubits: dict[str, None] = {}
+        self._live_cbits: dict[str, None] = {}
+        self._measured_per_node: dict[str, int] = {}
+        self._lost_per_node: dict[str, int] = {}
+        self._present_per_node: dict[str, int] = {}
+        self._pos: int = 0
+        self._ent_version: int = 0
+        self._ref: _ReferenceState | None = None
+        self._clear_history()
+
+    # -- History of the trace, read through the replay position ---------------
+
+    def _clear_history(self) -> None:
+        """Start empty records.  New objects, so earlier snapshots keep theirs."""
+        self._q_order: list[str] = []
+        self._q_firsts: list[int] = []
+        self._q_first: dict[str, int] = {}
+        self._q_node_at: dict[str, list[int]] = {}
+        self._q_nodes: dict[str, list[str | None]] = {}
+        self._c_order: list[str] = []
+        self._c_firsts: list[int] = []
+        self._c_first: dict[str, int] = {}
+        self._c_node_at: dict[str, list[int]] = {}
+        self._c_nodes: dict[str, list[str | None]] = {}
+        self._m_order: list[str] = []
+        self._m_firsts: list[int] = []
+        self._m_first: dict[str, int] = {}
+        self._r_order: list[str] = []
+        self._r_firsts: list[int] = []
+        self._r_first: dict[str, int] = {}
+        self._d_order: list[str] = []
+        self._d_firsts: list[int] = []
+        self._d_first: dict[str, int] = {}
+        self._rc_order: list[str] = []
+        self._rc_firsts: list[int] = []
+        self._rc_first: dict[str, int] = {}
+        self._lost_starts: list[int] = []
+        self._lost_ends: list[int] = []
+        self._marker_deltas: dict[int, list[tuple[int, str, int]]] = {}
+
+    @property
+    def qubits(self) -> Mapping[str, Qubit]:
+        """Every qubit created up to the positioned time (label -> ``Qubit``)."""
+        if self._ref is not None:
+            return self._ref.qubits
+        return _RecordsBefore(
+            Qubit, self._q_order, self._q_firsts, self._q_first, self._q_node_at, self._q_nodes, self._pos
+        )
+
+    @property
+    def cbits(self) -> Mapping[str, ClassicalBit]:
+        """Every classical bit created up to the positioned time (label -> ``ClassicalBit``)."""
+        if self._ref is not None:
+            return self._ref.cbits
+        return _RecordsBefore(
+            ClassicalBit, self._c_order, self._c_firsts, self._c_first, self._c_node_at, self._c_nodes, self._pos
+        )
+
+    @property
+    def measured_qubits(self) -> Set[str]:
+        """Qubits measured at or before the positioned time."""
+        if self._ref is not None:
+            return self._ref.measured_qubits
+        return _LabelsBefore(self._m_order, self._m_firsts, self._m_first, self._pos)
+
+    @property
+    def removed_qubits(self) -> Set[str]:
+        """Qubits removed at or before the positioned time."""
+        if self._ref is not None:
+            return self._ref.removed_qubits
+        return _LabelsBefore(self._r_order, self._r_firsts, self._r_first, self._pos)
+
+    @property
+    def discarded_qubits(self) -> Set[str]:
+        """Qubits removed with ``reason == "discarded"`` at or before the positioned time."""
+        if self._ref is not None:
+            return self._ref.discarded_qubits
+        return _LabelsBefore(self._d_order, self._d_firsts, self._d_first, self._pos)
+
+    @property
+    def removed_cbits(self) -> Set[str]:
+        """Classical bits removed at or before the positioned time."""
+        if self._ref is not None:
+            return self._ref.removed_cbits
+        return _LabelsBefore(self._rc_order, self._rc_firsts, self._rc_first, self._pos)
+
+    def _is_measured(self, label: str) -> bool:
+        if self._ref is not None:
+            return label in self._ref.measured_qubits
+        return self._m_first.get(label, _NEVER) < self._pos
+
+    def _is_removed(self, label: str) -> bool:
+        if self._ref is not None:
+            return label in self._ref.removed_qubits
+        return self._r_first.get(label, _NEVER) < self._pos
+
+    def _build_history(self) -> None:
+        """Record, in one pass over the actions, everything that only accumulates.
+
+        For every qubit and classical bit: the position of its creation and
+        of each change of its host node.  For the measured, removed and
+        discarded sets: the position at which each label first enters.  From
+        these, the content of any such set at a replay position is a prefix
+        of the record, and the host node of a qubit is one binary search
+        away; nothing of it has to be replayed or copied into a checkpoint.
+
+        The pass also derives the changes of the per-node counts -- measured
+        qubits, lost qubits, qubits not removed -- keyed by the position that
+        causes them, so that the replay keeps those counts current without
+        scanning the history.
+        @ingroup q2nsviz_engine
+        """
+        self._clear_history()
+        q_first, q_order, q_node_at, q_nodes = self._q_first, self._q_order, self._q_node_at, self._q_nodes
+        c_first, c_order, c_node_at, c_nodes = self._c_first, self._c_order, self._c_node_at, self._c_nodes
+        m_first, m_order = self._m_first, self._m_order
+        r_first, r_order = self._r_first, self._r_order
+        d_first, d_order = self._d_first, self._d_order
+        rc_first, rc_order = self._rc_first, self._rc_order
+        deltas = self._marker_deltas
+        shown: tuple[dict[str, str], dict[str, str], dict[str, str]] = ({}, {}, {})
+
+        def refresh(k: int, label: str) -> None:
+            node = q_nodes[label][-1] if label in q_first else None
+            measured = label in m_first
+            removed = label in r_first
+            lost = removed and not measured and label not in d_first
+            for which, flag in ((0, measured), (1, lost), (2, not removed)):
+                wanted = node if flag and node else None
+                have = shown[which].get(label)
+                if have == wanted:
+                    continue
+                bucket = deltas.setdefault(k, [])
+                if have is not None:
+                    bucket.append((which, have, -1))
+                if wanted is not None:
+                    bucket.append((which, wanted, 1))
+                    shown[which][label] = wanted
+                else:
+                    del shown[which][label]
+
+        for k, (_t, _idx, _phase, kind, event) in enumerate(self._actions):
+            if kind == "createQubit":
+                label = event["label"]
+                if label not in q_first:
+                    q_first[label] = k
+                    q_order.append(label)
+                    q_node_at[label] = [k]
+                    q_nodes[label] = [event.get("node")]
+                else:
+                    q_node_at[label].append(k)
+                    q_nodes[label].append(event.get("node"))
+                refresh(k, label)
+            elif kind in ("arriveEndQubit", "arriveQubit"):
+                bit = event["bit"]
+                if bit in q_first:
+                    q_node_at[bit].append(k)
+                    q_nodes[bit].append(event.get("to"))
+                    refresh(k, bit)
+            elif kind == "createCbit":
+                label = event["label"]
+                if label not in c_first:
+                    c_first[label] = k
+                    c_order.append(label)
+                    c_node_at[label] = [k]
+                    c_nodes[label] = [event.get("node")]
+                else:
+                    c_node_at[label].append(k)
+                    c_nodes[label].append(event.get("node"))
+            elif kind in ("arriveEndCbit", "arriveCbit"):
+                bit = event["bit"]
+                if bit in c_first:
+                    c_node_at[bit].append(k)
+                    c_nodes[bit].append(event.get("to"))
+            elif kind in ("measureCommit", "graphMeasureCommit"):
+                bit = event.get("bit")
+                if bit:
+                    if bit not in m_first:
+                        m_first[bit] = k
+                        m_order.append(bit)
+                    refresh(k, bit)
+            elif kind == "removeQubit":
+                bit = event["bit"]
+                if bit not in r_first:
+                    r_first[bit] = k
+                    r_order.append(bit)
+                if event.get("reason") == "discarded" and bit not in d_first:
+                    d_first[bit] = k
+                    d_order.append(bit)
+                refresh(k, bit)
+            elif kind == "removeCbit":
+                bit = event["bit"]
+                if bit not in rc_first:
+                    rc_first[bit] = k
+                    rc_order.append(bit)
+
+        self._q_firsts = [q_first[label] for label in q_order]
+        self._c_firsts = [c_first[label] for label in c_order]
+        self._m_firsts = [m_first[label] for label in m_order]
+        self._r_firsts = [r_first[label] for label in r_order]
+        self._d_firsts = [d_first[label] for label in d_order]
+        self._rc_firsts = [rc_first[label] for label in rc_order]
+        starts, ends = [], []
+        for label in r_order:
+            start = r_first[label]
+            end = min(m_first.get(label, _NEVER), d_first.get(label, _NEVER))
+            if end > start:
+                starts.append(start)
+                ends.append(end)
+        ends.sort()
+        self._lost_starts, self._lost_ends = starts, ends
+
+    def _lost_at(self, pos: int) -> _LostLabels:
+        removed = _LabelsBefore(self._r_order, self._r_firsts, self._r_first, pos)
+        count = bisect.bisect_left(self._lost_starts, pos) - bisect.bisect_left(self._lost_ends, pos)
+        return _LostLabels(removed, self._r_first, self._m_first, self._d_first, pos, count)
 
     def reset(self):
         """Clear all loaded state."""
+        self.validation_issues = []
         self.nodes.clear()
         self.channels.clear()
         self.events.clear()
@@ -335,6 +782,9 @@ class SimulationStateManager:
         self._checkpoints.clear()
         self._checkpoint_times.clear()
         self._cursor = None
+        self._ref = None
+        self._pos = 0
+        self._clear_history()
         self._clear_replay_state()
 
     # -- Event loading ------------------------------------------------------
@@ -346,8 +796,8 @@ class SimulationStateManager:
         file; a path is parsed with ``EventFileParser`` first, with any
         parse errors logged as warnings.  Processes ``createNode`` and
         ``createChannel`` events immediately; all other event types are
-        deferred to ``snapshot_at()``.  Runs ``_validate_events()`` and logs
-        any detected issues as warnings.
+        deferred to ``snapshot_at()``.  Runs ``_validate_events()``, keeps the
+        issues in ``validation_issues`` and logs them; malformed events are skipped.
 
         @param source  List of raw event dictionaries from
                        ``EventFileParser``, or the path of a JSON/NDJSON
@@ -364,11 +814,14 @@ class SimulationStateManager:
         else:
             events = source
         self.reset()
-        self.events = events
-
-        issues = self._validate_events(events)
-        for issue in issues:
+        skipped: list[int] = []
+        self.validation_issues = self._validate_events(events, skipped)
+        for issue in self.validation_issues:
             logger.warning("Trace validation: %s", issue)
+        if skipped:
+            drop = set(skipped)
+            events = [event for idx, event in enumerate(events) if idx not in drop]
+        self.events = events
 
         seen_channels: set[tuple] = set()
         for event in events:
@@ -405,6 +858,7 @@ class SimulationStateManager:
         self._build_index()
         self._build_timeline()
         self._build_actions()
+        self._build_history()
         self._build_checkpoints()
 
     def _build_index(self):
@@ -457,13 +911,14 @@ class SimulationStateManager:
 
     # -- Validation ---------------------------------------------------------
 
-    def _validate_events(self, events: list[dict[str, Any]]) -> list[str]:
+    def _validate_events(self, events: list[dict[str, Any]], skipped: list[int] | None = None) -> list[str]:
         """Validate the event stream and return a list of issue descriptions.
 
         Checks performed:
-        - Timestamps are non-negative and non-decreasing.
+        - Events can be replayed; the indices of those that cannot are appended to *skipped*.
+        - Timestamps are non-negative and non-decreasing (transfers by their departure).
         - t0_ns <= t1_ns for movement events (sendQubit, sendCbit, sendPacket).
-        - Qubit and node labels referenced before createQubit / createNode.
+        - Labels are present, created once, and referenced after createQubit / createNode.
         - duration_ns windows (``[t_ns - duration_ns, t_ns)``) that reach back
           before t=0 or before the referenced qubit existed.
         """
@@ -473,96 +928,131 @@ class SimulationStateManager:
         last_t: int = -1
 
         for idx, ev in enumerate(events):
-            ev_type = ev.get("type", "")
-            t = ev.get("t_ns")
+            try:
+                ev_type = ev.get("type", "")
+                t = ev.get("t_ns")
+                start = t if t is not None else ev.get("t0_ns")
 
-            if t is not None:
-                if t < 0:
-                    issues.append(f"Event #{idx} ({ev_type}): negative t_ns={t}")
-                if t < last_t:
-                    issues.append(
-                        f"Event #{idx} ({ev_type}): t_ns={t} is before previous "
-                        f"t_ns={last_t} \u2014 events are out of chronological order"
-                    )
-                last_t = max(last_t, t)
-
-            if ev_type in {"sendQubit", "sendCbit", "sendPacket"}:
-                t0, t1 = ev.get("t0_ns"), ev.get("t1_ns")
-                if t0 is not None and t1 is not None and t0 > t1:
-                    issues.append(f"Event #{idx} ({ev_type}): t0_ns={t0} > t1_ns={t1}")
-
-            if ev_type == "createNode":
-                label = ev.get("label")
-                if label:
-                    known_nodes.add(label)
-
-            elif ev_type == "createChannel":
-                for field in ("from", "to"):
-                    ref = ev.get(field)
-                    if ref and ref not in known_nodes:
-                        issues.append(f"Event #{idx} (createChannel): '{field}' references unknown node '{ref}'")
-
-            elif ev_type == "createQubit":
-                label = ev.get("label")
-                if not label:
-                    issues.append(f"Event #{idx} (createQubit): missing 'label' field")
-                else:
-                    known_bits[label] = t if t is not None else 0
-
-            elif ev_type == "createCbit":
-                label = ev.get("label")
-                if not label:
-                    issues.append(f"Event #{idx} (createCbit): missing 'label' field")
-                else:
-                    known_bits[label] = t if t is not None else 0
-
-            elif ev_type in {"measure", "graphMeasure", "removeQubit"}:
-                qubit_label = ev.get("bit")
-                if qubit_label and qubit_label not in known_bits:
-                    issues.append(f"Event #{idx} ({ev_type}): qubit '{qubit_label}' referenced before createQubit")
-                if ev_type != "removeQubit" and qubit_label:
-                    issues.extend(
-                        self._window_issues(idx, ev_type, t, ev.get("duration_ns"), [qubit_label], known_bits)
-                    )
-
-            elif ev_type in {"removeCbit"}:
-                cbit_label = ev.get("bit")
-                if cbit_label and cbit_label not in known_bits:
-                    issues.append(f"Event #{idx} ({ev_type}): cbit '{cbit_label}' referenced before createCbit")
-
-            elif ev_type == "sendQubit":
-                qubit_label = ev.get("bit")
-                if qubit_label and qubit_label not in known_bits:
-                    issues.append(f"Event #{idx} (sendQubit): qubit '{qubit_label}' referenced before createQubit")
-                for field in ("from", "to"):
-                    ref = ev.get(field)
-                    if ref and ref not in known_nodes:
-                        issues.append(f"Event #{idx} (sendQubit): '{field}' references unknown node '{ref}'")
-
-            elif ev_type == "sendCbit":
-                cbit_label = ev.get("bit")
-                if cbit_label and cbit_label not in known_bits:
-                    issues.append(f"Event #{idx} (sendCbit): cbit '{cbit_label}' referenced before createCbit")
-                for field in ("from", "to"):
-                    ref = ev.get(field)
-                    if ref and ref not in known_nodes:
-                        issues.append(f"Event #{idx} (sendCbit): '{field}' references unknown node '{ref}'")
-
-            elif ev_type == "sendPacket":
-                for field in ("from", "to"):
-                    ref = ev.get(field)
-                    if ref and ref not in known_nodes:
-                        issues.append(f"Event #{idx} (sendPacket): '{field}' references unknown node '{ref}'")
-
-            elif ev_type == "entangle":
-                for qubit_label in ev.get("bits", []):
-                    if qubit_label not in known_bits:
+                if start is not None:
+                    if start < 0:
+                        issues.append(f"Event #{idx} ({ev_type}): negative time {start}")
+                    if start < last_t:
                         issues.append(
-                            f"Event #{idx} (entangle): qubit '{qubit_label}' referenced before createQubit"
+                            f"Event #{idx} ({ev_type}): time {start} precedes the previous time "
+                            f"{last_t} (events out of chronological order)"
                         )
-                issues.extend(
-                    self._window_issues(idx, ev_type, t, ev.get("duration_ns"), ev.get("bits", []), known_bits)
-                )
+                    last_t = max(last_t, start)
+                elif ev.get("t_ns", 0) is None or ev.get("t0_ns", 0) is None:
+                    raise TypeError("null time")
+
+                if ev_type in {"sendQubit", "sendCbit", "sendPacket"}:
+                    t0 = ev.get("t0_ns")
+                    t1 = ev.get("t1_ns", t0)
+                    if t0 is not None and t0 > t1:
+                        issues.append(f"Event #{idx} ({ev_type}): t0_ns={t0} > t1_ns={t1}")
+
+                if ev_type == "createNode":
+                    label = ev.get("label")
+                    if not label:
+                        issues.append(f"Event #{idx} (createNode): missing 'label' field")
+                    else:
+                        if label in known_nodes:
+                            issues.append(f"Event #{idx} (createNode): '{label}' already created")
+                        known_nodes.add(label)
+
+                elif ev_type == "createChannel":
+                    for field in ("from", "to"):
+                        ref = ev.get(field)
+                        if ref and ref not in known_nodes:
+                            issues.append(
+                                f"Event #{idx} (createChannel): '{field}' references unknown node '{ref}'"
+                            )
+
+                elif ev_type in {"createQubit", "createCbit"}:
+                    label = ev.get("label")
+                    if not label:
+                        issues.append(f"Event #{idx} ({ev_type}): missing 'label' field")
+                    else:
+                        if label in known_bits:
+                            issues.append(f"Event #{idx} ({ev_type}): '{label}' already created")
+                        known_bits[label] = t if t is not None else 0
+
+                elif ev_type in {"measure", "graphMeasure", "removeQubit"}:
+                    qubit_label = ev.get("bit")
+                    if not qubit_label:
+                        issues.append(f"Event #{idx} ({ev_type}): missing 'bit' field")
+                    elif qubit_label not in known_bits:
+                        issues.append(
+                            f"Event #{idx} ({ev_type}): qubit '{qubit_label}' referenced before createQubit"
+                        )
+                    if ev_type != "removeQubit" and qubit_label:
+                        issues.extend(
+                            self._window_issues(idx, ev_type, t, ev.get("duration_ns"), [qubit_label], known_bits)
+                        )
+
+                elif ev_type == "removeCbit":
+                    cbit_label = ev.get("bit")
+                    if not cbit_label:
+                        issues.append(f"Event #{idx} ({ev_type}): missing 'bit' field")
+                    elif cbit_label not in known_bits:
+                        issues.append(
+                            f"Event #{idx} ({ev_type}): cbit '{cbit_label}' referenced before createCbit"
+                        )
+
+                elif ev_type == "sendQubit":
+                    qubit_label = ev.get("bit")
+                    if not qubit_label:
+                        issues.append(f"Event #{idx} (sendQubit): missing 'bit' field")
+                    elif qubit_label not in known_bits:
+                        issues.append(
+                            f"Event #{idx} (sendQubit): qubit '{qubit_label}' referenced before createQubit"
+                        )
+                    for field in ("from", "to"):
+                        ref = ev.get(field)
+                        if ref and ref not in known_nodes:
+                            issues.append(f"Event #{idx} (sendQubit): '{field}' references unknown node '{ref}'")
+
+                elif ev_type == "sendCbit":
+                    cbit_label = ev.get("bit")
+                    if not cbit_label:
+                        issues.append(f"Event #{idx} (sendCbit): missing 'bit' field")
+                    elif cbit_label not in known_bits:
+                        issues.append(f"Event #{idx} (sendCbit): cbit '{cbit_label}' referenced before createCbit")
+                    for field in ("from", "to"):
+                        ref = ev.get(field)
+                        if ref and ref not in known_nodes:
+                            issues.append(f"Event #{idx} (sendCbit): '{field}' references unknown node '{ref}'")
+
+                elif ev_type == "sendPacket":
+                    for field in ("from", "to"):
+                        ref = ev.get(field)
+                        if ref and ref not in known_nodes:
+                            issues.append(f"Event #{idx} (sendPacket): '{field}' references unknown node '{ref}'")
+
+                elif ev_type == "entangle":
+                    bits = ev.get("bits", [])
+                    if len(bits) < 2:
+                        issues.append(f"Event #{idx} (entangle): fewer than two qubits in 'bits'")
+                    for qubit_label in bits:
+                        if qubit_label not in known_bits:
+                            if not isinstance(qubit_label, str):
+                                raise TypeError("label is not a string")
+                            issues.append(
+                                f"Event #{idx} (entangle): qubit '{qubit_label}' referenced before createQubit"
+                            )
+                    issues.extend(self._window_issues(idx, ev_type, t, ev.get("duration_ns"), bits, known_bits))
+
+                elif ev_type == "traceFormat":
+                    if ev.get("version") != 2:
+                        issues.append(f"Event #{idx}: trace format version {ev.get('version')} is not supported")
+
+                elif not ev_type:
+                    issues.append(f"Event #{idx}: missing 'type' field")
+
+            except (AttributeError, TypeError):
+                issues.append(f"Event #{idx}: malformed event, skipped")
+                if skipped is not None:
+                    skipped.append(idx)
 
         return issues
 
@@ -578,14 +1068,14 @@ class SimulationStateManager:
         if t_start < 0:
             issues.append(
                 f"Event #{idx} ({ev_type}): duration_ns={duration} exceeds t_ns={t} "
-                f"— processing window clipped at t=0"
+                f"(processing window clipped at t=0)"
             )
         for bit in bits:
             created = known_bits.get(bit)
             if created is not None and t_start < created:
                 issues.append(
                     f"Event #{idx} ({ev_type}): window [{t_start}, {t}) starts before "
-                    f"createQubit of '{bit}' at t_ns={created} — acausal duration_ns"
+                    f"createQubit of '{bit}' at t_ns={created} (acausal duration_ns)"
                 )
         return issues
 
@@ -602,6 +1092,9 @@ class SimulationStateManager:
         window expand into start/end actions that maintain the operation-ring
         sets; transfers expand into departure/arrival actions.  Malformed
         events are warned about once here and skipped.
+
+        The actions are ordered by ``(t_ns, event index, phase)``, which is unique
+        per action, so that sorting never compares two events.
         @ingroup q2nsviz_engine
         """
         actions: list[tuple[int, int, int, str, dict[str, Any]]] = []
@@ -678,7 +1171,7 @@ class SimulationStateManager:
                     continue
                 actions.append((t, idx, 0, "removeCbit", event))
 
-        actions.sort(key=lambda a: (a[0], a[1], a[2]))
+        actions.sort()
         self._actions = actions
 
     @staticmethod
@@ -694,35 +1187,32 @@ class SimulationStateManager:
             counter[key] = n - 1
 
     def _apply_action(self, kind: str, event: dict[str, Any]) -> None:
-        """Apply one atomic action to the live replay state."""
+        """Apply one atomic action to the live replay state.
+
+        ``self._pos`` is the index of the action.  Only what can shrink is
+        updated here; what accumulates is read from the records of
+        ``_build_history()`` through the position.
+
+        The ``arriveQubit`` and ``arriveCbit`` actions only change the host node of
+        a label, which is read from the history records: nothing is applied for them.
+        """
         if kind == "createQubit":
             label = event["label"]
-            self.qubits[label] = Qubit(label=label, node=event.get("node"))
+            pos = self._pos
+            if self._r_first.get(label, _NEVER) >= pos and self._m_first.get(label, _NEVER) >= pos:
+                self._live_qubits[label] = None
         elif kind == "createCbit":
             label = event["label"]
-            self.cbits[label] = ClassicalBit(label=label, node=event.get("node"))
+            if self._rc_first.get(label, _NEVER) >= self._pos:
+                self._live_cbits[label] = None
         elif kind == "transitStartQubit":
             self._counter_inc(self._win_inflight_qubits, event["bit"])
         elif kind == "arriveEndQubit":
-            bit = event["bit"]
-            if bit in self.qubits:
-                self.qubits[bit].node = event.get("to")
-            self._counter_dec(self._win_inflight_qubits, bit)
-        elif kind == "arriveQubit":
-            bit = event["bit"]
-            if bit in self.qubits:
-                self.qubits[bit].node = event.get("to")
+            self._counter_dec(self._win_inflight_qubits, event["bit"])
         elif kind == "transitStartCbit":
             self._counter_inc(self._win_inflight_cbits, event["bit"])
         elif kind == "arriveEndCbit":
-            bit = event["bit"]
-            if bit in self.cbits:
-                self.cbits[bit].node = event.get("to")
-            self._counter_dec(self._win_inflight_cbits, bit)
-        elif kind == "arriveCbit":
-            bit = event["bit"]
-            if bit in self.cbits:
-                self.cbits[bit].node = event.get("to")
+            self._counter_dec(self._win_inflight_cbits, event["bit"])
         elif kind == "gateStart":
             for label in event.get("bits", []):
                 self._counter_inc(self._win_gate, label)
@@ -745,7 +1235,7 @@ class SimulationStateManager:
         elif kind == "measureCommit":
             bit = event.get("bit")
             if bit:
-                self.measured_qubits.add(bit)
+                self._live_qubits.pop(bit, None)
             self._ent_graph_remove_vertex(bit)
         elif kind == "graphMeasureStart":
             bit = event.get("bit")
@@ -758,42 +1248,64 @@ class SimulationStateManager:
         elif kind == "graphMeasureCommit":
             target = event.get("bit")
             if target:
-                self.measured_qubits.add(target)
+                self._live_qubits.pop(target, None)
             self._perform_graph_measurement(target, event.get("base", "Z"), event.get("supportNode"))
         elif kind == "removeQubit":
             bit = event["bit"]
-            self.removed_qubits.add(bit)
-            if event.get("reason") == "discarded":
-                self.discarded_qubits.add(bit)
+            self._live_qubits.pop(bit, None)
             self._ent_graph_remove_vertex(bit)
         elif kind == "removeCbit":
-            self.removed_cbits.add(event["bit"])
+            self._live_cbits.pop(event["bit"], None)
+
+    def _replay(self, i: int, t_ns: int | None, stop: int | None = None) -> int:
+        """Apply the actions from index *i* on, up to time *t_ns* or to index *stop*.
+
+        @returns  The index of the first action not applied, which is also the new position.
+        """
+        actions = self._actions
+        deltas = self._marker_deltas
+        n = len(actions) if stop is None else stop
+        while i < n and (t_ns is None or actions[i][0] <= t_ns):
+            self._pos = i
+            self._apply_action(actions[i][3], actions[i][4])
+            if i in deltas:
+                per_node = (self._measured_per_node, self._lost_per_node, self._present_per_node)
+                for which, node, change in deltas[i]:
+                    counts = per_node[which]
+                    value = counts.get(node, 0) + change
+                    if value:
+                        counts[node] = value
+                    else:
+                        counts.pop(node, None)
+            i += 1
+        self._pos = i
+        return i
 
     def _clear_replay_state(self) -> None:
         """Reset the live replay state to the pre-simulation (t < 0) state."""
-        self.qubits.clear()
-        self.cbits.clear()
+        self._ent_version += 1
         self.ent_graph.clear()
-        self.measured_qubits.clear()
-        self.removed_qubits.clear()
-        self.discarded_qubits.clear()
-        self.removed_cbits.clear()
+        self._live_qubits.clear()
+        self._live_cbits.clear()
+        self._measured_per_node.clear()
+        self._lost_per_node.clear()
+        self._present_per_node.clear()
         self._win_inflight_qubits.clear()
         self._win_inflight_cbits.clear()
         self._win_gate.clear()
         self._win_measuring.clear()
         self._win_graph_measuring.clear()
+        self._pos = 0
 
     def _capture_snapshot(self) -> _StateSnapshot:
         """Copy the live replay state into an immutable checkpoint."""
         return _StateSnapshot(
-            qubits={k: Qubit(label=v.label, node=v.node) for k, v in self.qubits.items()},
-            cbits={k: ClassicalBit(label=v.label, node=v.node) for k, v in self.cbits.items()},
             ent_graph={k: frozenset(v) for k, v in self.ent_graph.items()},
-            measured_qubits=frozenset(self.measured_qubits),
-            removed_qubits=frozenset(self.removed_qubits),
-            discarded_qubits=frozenset(self.discarded_qubits),
-            removed_cbits=frozenset(self.removed_cbits),
+            live_qubits=tuple(self._live_qubits),
+            live_cbits=tuple(self._live_cbits),
+            measured_per_node=dict(self._measured_per_node),
+            lost_per_node=dict(self._lost_per_node),
+            qubits_per_node=dict(self._present_per_node),
             inflight_qubits=dict(self._win_inflight_qubits),
             inflight_cbits=dict(self._win_inflight_cbits),
             gate_qubits=dict(self._win_gate),
@@ -803,13 +1315,13 @@ class SimulationStateManager:
 
     def _restore_snapshot(self, snap: _StateSnapshot) -> None:
         """Replace the live replay state with fresh mutable copies of *snap*."""
-        self.qubits = {k: Qubit(label=v.label, node=v.node) for k, v in snap.qubits.items()}
-        self.cbits = {k: ClassicalBit(label=v.label, node=v.node) for k, v in snap.cbits.items()}
+        self._ent_version += 1
         self.ent_graph = defaultdict(set, {k: set(v) for k, v in snap.ent_graph.items()})
-        self.measured_qubits = set(snap.measured_qubits)
-        self.removed_qubits = set(snap.removed_qubits)
-        self.discarded_qubits = set(snap.discarded_qubits)
-        self.removed_cbits = set(snap.removed_cbits)
+        self._live_qubits = dict.fromkeys(snap.live_qubits)
+        self._live_cbits = dict.fromkeys(snap.live_cbits)
+        self._measured_per_node = dict(snap.measured_per_node)
+        self._lost_per_node = dict(snap.lost_per_node)
+        self._present_per_node = dict(snap.qubits_per_node)
         self._win_inflight_qubits = dict(snap.inflight_qubits)
         self._win_inflight_cbits = dict(snap.inflight_cbits)
         self._win_gate = dict(snap.gate_qubits)
@@ -819,10 +1331,11 @@ class SimulationStateManager:
     def _build_checkpoints(self) -> None:
         """Replay the action stream once, storing sparse checkpoints.
 
-        A checkpoint is stored after roughly every ``_CHECKPOINT_INTERVAL``
+        A checkpoint is stored after roughly every ``checkpoint_interval``
         applied actions, always on a boundary between distinct timestamps so
-        that a restored checkpoint reflects every action at its time.  Memory
-        is O(actions / interval) snapshots; traces shorter than the interval
+        that a restored checkpoint reflects every action at its time.  Each
+        one holds the live state only, so the memory is O(actions / interval)
+        times the size of the live state; traces shorter than the interval
         store none and replay from the empty state on demand.
 
         Called automatically at the end of ``load_events()``.  Leaves the
@@ -835,17 +1348,14 @@ class SimulationStateManager:
         actions = self._actions
         n = len(actions)
         i = 0
-        since_checkpoint = 0
+        last_checkpoint = 0
         while i < n:
             t_block = actions[i][0]
-            while i < n and actions[i][0] == t_block:
-                self._apply_action(actions[i][3], actions[i][4])
-                i += 1
-                since_checkpoint += 1
-            if since_checkpoint >= self._CHECKPOINT_INTERVAL and i < n:
+            i = self._replay(i, t_block)
+            if i - last_checkpoint >= self.checkpoint_interval and i < n:
                 self._checkpoint_times.append(t_block)
                 self._checkpoints.append((i, self._capture_snapshot()))
-                since_checkpoint = 0
+                last_checkpoint = i
         self._clear_replay_state()
         self._cursor = None
 
@@ -855,83 +1365,98 @@ class SimulationStateManager:
         self,
         t_ns: int,
         *,
+        qubits: Mapping[str, Qubit],
+        cbits: Mapping[str, ClassicalBit],
+        measured_qubits: Set[str],
+        removed_qubits: Set[str],
+        discarded_qubits: Set[str],
+        lost_qubits: Set[str],
+        removed_cbits: Set[str],
+        live_qubits: Iterable[str],
+        live_cbits: Iterable[str],
+        measured_per_node: Mapping[str, int],
+        lost_per_node: Mapping[str, int],
+        qubits_per_node: Mapping[str, int],
         inflight_qubits: Iterable[str],
         gate_qubits: Iterable[str],
         measuring_qubits: Iterable[str],
         graph_measuring_qubits: Iterable[str],
         inflight_cbits: Iterable[str],
     ) -> Snapshot:
-        """Package the current live replay state as an immutable ``Snapshot``.
+        """Package the current replay state as an immutable ``Snapshot``.
 
-        A pure function of the live state: both the incremental engine
-        (``snapshot_at()``) and the from-scratch reference
-        (``_snapshot_at_uncached()``) position the state independently and
-        then delegate here, so shared packaging cannot mask a divergence
-        between the two replay paths.  The operation-window sets are computed
-        by each caller and passed in.  Empty adjacency entries are dropped
+        Both the incremental engine (``snapshot_at()``) and the from-scratch
+        reference (``_snapshot_at_uncached()``) position the state
+        independently and then delegate here.  Each caller computes what it
+        tracks in its own way and passes it in: the incremental engine hands
+        over its views of the history and the counts it maintains, the
+        reference replay its plain containers and the same quantities derived
+        by brute force.  Shared packaging therefore cannot mask a divergence
+        between the two replay paths.  Empty adjacency entries are dropped
         from ``ent_graph`` and entangled components are keyed by their
         smallest member, so snapshots from the two paths compare equal
         whenever the underlying state matches.
         @ingroup q2nsviz_engine
         """
-        measured = frozenset(self.measured_qubits)
-        removed = frozenset(self.removed_qubits)
-        discarded = frozenset(self.discarded_qubits)
         groups = self.get_entangled_states()
+        live = tuple(live_qubits)
         return Snapshot(
             t_ns=t_ns,
             nodes=self.nodes,
             channels=self.channels,
-            qubits={k: Qubit(label=v.label, node=v.node) for k, v in self.qubits.items()},
-            cbits={k: ClassicalBit(label=v.label, node=v.node) for k, v in self.cbits.items()},
+            qubits=qubits,
+            cbits=cbits,
             ent_graph={q: frozenset(nbrs) for q, nbrs in self.ent_graph.items() if nbrs},
             entangled_states={min(members): tuple(sorted(members)) for members in groups.values()},
-            measured_qubits=measured,
-            removed_qubits=removed,
-            discarded_qubits=discarded,
-            lost_qubits=removed - measured - discarded,
-            live_qubit_labels=frozenset(q for q in self.qubits if q not in removed and q not in measured),
+            measured_qubits=measured_qubits,
+            removed_qubits=removed_qubits,
+            discarded_qubits=discarded_qubits,
+            lost_qubits=lost_qubits,
+            live_qubit_labels=frozenset(live),
             inflight_qubits=frozenset(inflight_qubits),
             inflight_cbits=frozenset(inflight_cbits),
             gate_qubits=frozenset(gate_qubits),
             measuring_qubits=frozenset(measuring_qubits),
             graph_measuring_qubits=frozenset(graph_measuring_qubits),
-            removed_cbits=frozenset(self.removed_cbits),
+            removed_cbits=removed_cbits,
+            live_qubits=live,
+            live_cbits=tuple(live_cbits),
+            measured_per_node=dict(measured_per_node),
+            lost_per_node=dict(lost_per_node),
+            qubits_per_node=dict(qubits_per_node),
         )
 
     def seek(self, t_ns: int) -> None:
         """Position the replay state at *t_ns* without packaging a ``Snapshot``.
 
-        Moving forward in time continues incrementally from the last queried
-        position; moving backward restores the nearest checkpoint at or before
-        *t_ns* and replays the gap (at most ``_CHECKPOINT_INTERVAL`` actions
-        after a restore).  Valid for arbitrary timestamps, not only keyframes
-        in ``time_array``.
+        A short step forward continues incrementally from the last queried
+        position.  Any other move, backward or forward past a checkpoint,
+        restores the nearest checkpoint at or before *t_ns* and replays the
+        gap, which is about ``checkpoint_interval`` actions at most (a
+        checkpoint is never taken between two actions at the same time).
+        Valid for arbitrary timestamps, not only keyframes in ``time_array``.
 
-        This is the O(advanced-actions) positioning primitive shared by
-        ``snapshot_at()``.  Use it directly for bulk timeline scans where the
-        O(#qubits) packaging cost of a full ``Snapshot`` per step would
-        dominate, then read the query helpers (``get_entangled_states()``
-        and friends) on the positioned state.
+        This is the positioning primitive shared by ``snapshot_at()``: its
+        cost is the number of actions advanced, plus the size of the live
+        state when a checkpoint is restored.  Use it directly for bulk
+        timeline scans, then read the query helpers
+        (``get_entangled_states()`` and friends) on the positioned state.
 
         @param t_ns  Simulation timestamp in nanoseconds.
         @ingroup q2nsviz_engine
         """
-        actions = self._actions
-        if self._cursor is not None and t_ns >= self._cursor[0]:
-            i = self._cursor[1]
+        self._ref = None
+        pos = bisect.bisect_right(self._checkpoint_times, t_ns) - 1
+        cursor = self._cursor
+        if cursor is not None and t_ns >= cursor[0] and (pos < 0 or self._checkpoints[pos][0] <= cursor[1]):
+            i = cursor[1]
+        elif pos >= 0:
+            i, snap = self._checkpoints[pos]
+            self._restore_snapshot(snap)
         else:
-            pos = bisect.bisect_right(self._checkpoint_times, t_ns) - 1
-            if pos >= 0:
-                i, snap = self._checkpoints[pos]
-                self._restore_snapshot(snap)
-            else:
-                self._clear_replay_state()
-                i = 0
-        n = len(actions)
-        while i < n and actions[i][0] <= t_ns:
-            self._apply_action(actions[i][3], actions[i][4])
-            i += 1
+            self._clear_replay_state()
+            i = 0
+        i = self._replay(i, t_ns)
         self._cursor = (t_ns, i)
 
     def snapshot_at(self, t_ns: int) -> Snapshot:
@@ -952,6 +1477,18 @@ class SimulationStateManager:
         self.seek(t_ns)
         return self._make_snapshot(
             t_ns,
+            qubits=self.qubits,
+            cbits=self.cbits,
+            measured_qubits=self.measured_qubits,
+            removed_qubits=self.removed_qubits,
+            discarded_qubits=self.discarded_qubits,
+            lost_qubits=self._lost_at(self._pos),
+            removed_cbits=self.removed_cbits,
+            live_qubits=self._live_qubits,
+            live_cbits=self._live_cbits,
+            measured_per_node=self._measured_per_node,
+            lost_per_node=self._lost_per_node,
+            qubits_per_node=self._present_per_node,
             inflight_qubits=self._win_inflight_qubits,
             gate_qubits=self._win_gate,
             measuring_qubits=self._win_measuring,
@@ -975,13 +1512,9 @@ class SimulationStateManager:
         # From-scratch replay leaves the incremental cursor stale; invalidate it
         # so a later snapshot_at() restores from a checkpoint instead.
         self._cursor = None
-        self.qubits.clear()
-        self.cbits.clear()
+        self._ref = _ReferenceState()
+        self._ent_version += 1
         self.ent_graph.clear()
-        self.measured_qubits.clear()
-        self.removed_qubits.clear()
-        self.discarded_qubits.clear()
-        self.removed_cbits.clear()
         inflight_qubits: set[str] = set()
         inflight_cbits: set[str] = set()
         gate_qubits: set[str] = set()
@@ -1085,8 +1618,37 @@ class SimulationStateManager:
                     continue
                 self.removed_cbits.add(cbit_label)
 
+        ref = self._ref
+        qubits = {k: Qubit(label=v.label, node=v.node) for k, v in ref.qubits.items()}
+        cbits = {k: ClassicalBit(label=v.label, node=v.node) for k, v in ref.cbits.items()}
+        measured = frozenset(ref.measured_qubits)
+        removed = frozenset(ref.removed_qubits)
+        discarded = frozenset(ref.discarded_qubits)
+        removed_cbits = frozenset(ref.removed_cbits)
+        lost = removed - measured - discarded
+
+        def per_node(labels: Iterable[str]) -> dict[str, int]:
+            counts: dict[str, int] = {}
+            for label in labels:
+                qubit = qubits.get(label)
+                if qubit is not None and qubit.node:
+                    counts[qubit.node] = counts.get(qubit.node, 0) + 1
+            return counts
+
         return self._make_snapshot(
             t_ns,
+            qubits=qubits,
+            cbits=cbits,
+            measured_qubits=measured,
+            removed_qubits=removed,
+            discarded_qubits=discarded,
+            lost_qubits=lost,
+            removed_cbits=removed_cbits,
+            live_qubits=tuple(q for q in qubits if q not in removed and q not in measured),
+            live_cbits=tuple(c for c in cbits if c not in removed_cbits),
+            measured_per_node=per_node(measured),
+            lost_per_node=per_node(lost),
+            qubits_per_node=per_node(q for q in qubits if q not in removed),
             inflight_qubits=inflight_qubits,
             gate_qubits=gate_qubits,
             measuring_qubits=measuring_qubits,
@@ -1094,7 +1656,7 @@ class SimulationStateManager:
             inflight_cbits=inflight_cbits,
         )
 
-    # --- Entanglement graph helpers -----------------------------------------
+    # -- Entanglement graph helpers ------------------------------------------
 
     def _ent_graph_add_edge(self, qubit1: str, qubit2: str):
         """Toggle the entanglement edge between *qubit1* and *qubit2*.
@@ -1103,12 +1665,13 @@ class SimulationStateManager:
         identity, so a second ``entangle`` event on the same pair
         dis-entangles them.
         """
-        if qubit1 in self.measured_qubits or qubit2 in self.measured_qubits:
+        if self._is_measured(qubit1) or self._is_measured(qubit2):
             logger.warning("Ignoring entangle event: %s or %s is already measured", qubit1, qubit2)
             return
-        if qubit1 in self.removed_qubits or qubit2 in self.removed_qubits:
+        if self._is_removed(qubit1) or self._is_removed(qubit2):
             logger.warning("Ignoring entangle event: %s or %s is already removed/lost", qubit1, qubit2)
             return
+        self._ent_version += 1
         if qubit2 in self.ent_graph.get(qubit1, set()):
             self.ent_graph[qubit1].discard(qubit2)
             self.ent_graph[qubit2].discard(qubit1)
@@ -1119,6 +1682,7 @@ class SimulationStateManager:
     def _ent_graph_remove_vertex(self, qubit: str):
         """Remove *qubit* from the entanglement graph and clean up its edges."""
         if qubit in self.ent_graph:
+            self._ent_version += 1
             for connected in self.ent_graph[qubit]:
                 if connected in self.ent_graph:
                     self.ent_graph[connected].discard(qubit)
@@ -1130,6 +1694,7 @@ class SimulationStateManager:
             logger.warning("Qubit %s not found in entanglement graph", target)
             return
 
+        self._ent_version += 1
         neighbors = list(self.ent_graph[target])
         logger.debug("Local complementation on %s, neighbors: %s", target, neighbors)
 
@@ -1190,7 +1755,7 @@ class SimulationStateManager:
             logger.warning("Unknown basis '%s', defaulting to Z measurement", basis)
             self._ent_graph_remove_vertex(target)
 
-    # --- Query helpers ------------------------------------------------------
+    # -- Query helpers -------------------------------------------------------
 
     def get_entanglement_groups(self) -> dict[str, list[str]]:
         """Return all entanglement components as ``{root: [members]}``.
@@ -1234,13 +1799,39 @@ class SimulationStateManager:
         # Excluding "measured or lost" qubits reduces to "measured or removed";
         # plain membership tests avoid an O(all qubits) set subtraction per call.
         uf = UnionFind()
+        measured, removed = self._is_measured, self._is_removed
         for q, neighbors in self.ent_graph.items():
-            if q in self.measured_qubits or q in self.removed_qubits:
+            if measured(q) or removed(q):
                 continue
             for nbr in neighbors:
-                if nbr not in self.measured_qubits and nbr not in self.removed_qubits:
+                if not measured(nbr) and not removed(nbr):
                     uf.union(q, nbr)
         return {root: members for root, members in uf.groups().items() if len(members) > 1}
+
+    def entangled_state_counts(self, times: Iterable[int]) -> list[int]:
+        """Return the number of entangled states at each of *times*.
+
+        One pass along the trace: the state is positioned at each time in
+        turn, and the components are counted again only when the
+        entanglement graph has changed since the previous time.  Equal to
+        ``len(snapshot_at(t).entangled_states)`` for every *t*, without
+        packaging a ``Snapshot`` per time; meant for series over the whole
+        timeline, with *times* in increasing order.  Leaves the manager
+        positioned at the last time.
+
+        @param times  Simulation timestamps in nanoseconds.
+        @returns      One count per timestamp.
+        """
+        counts: list[int] = []
+        version = None
+        count = 0
+        for t in times:
+            self.seek(t)
+            if self._ent_version != version:
+                count = len(self.get_entangled_states())
+                version = self._ent_version
+            counts.append(count)
+        return counts
 
     def log_count_at(self, t_ns: int) -> int:
         """Return how many ``traceText`` events have a timestamp <= *t_ns*.
@@ -1303,8 +1894,8 @@ class EventFileParser:
 
         events: list[dict[str, Any]] = []
         errors: list[str] = []
-        for line_no, line in enumerate(content.split("\n"), start=1):
-            line = line.strip()
+        for line_no, raw_line in enumerate(content.split("\n"), start=1):
+            line = raw_line.strip()
             if not line:
                 continue
             try:

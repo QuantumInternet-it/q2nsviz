@@ -10,6 +10,7 @@ import argparse
 import logging
 import sys
 
+from . import __version__
 from .ui.window import main as launch_gui
 
 
@@ -26,6 +27,7 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
         help="Python log verbosity for the viewer process.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
 
 

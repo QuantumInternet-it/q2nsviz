@@ -1,14 +1,14 @@
 name: Documentation
 
 # Builds the Doxygen API reference and publishes it to GitHub Pages.
-# Runs on every push to main, or on demand from the Actions tab, so the
-# published site always matches the tip of main. Requires the repository to be
-# public with Pages set to
+# Runs on a published release, or on demand from the Actions tab -- never on a
+# plain commit, so the site always matches a tagged version. Requires the
+# repository to be public with Pages set to
 # "Build and deployment > Source: GitHub Actions" in the repo settings.
 
 on:
-  push:
-    branches: [main]
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:

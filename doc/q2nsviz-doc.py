@@ -20,8 +20,8 @@ network protocols and simulations.
 
 It jointly renders physical- and entanglement-connectivity graphs and supports
 entangled-state manipulations, facilitating an intuitive inspection of entanglement
-dynamics and protocol behavior.  Trace files are produced by the Q2NS simulator and
-follow an NDJSON or JSON-array format where each event object carries a nanosecond
+dynamics and protocol behavior.  Trace files are written by Q2NS, or by any other
+simulator, and follow an NDJSON or JSON-array format where each event object carries a nanosecond
 timestamp and a typed payload.
 
 @tableofcontents
@@ -69,24 +69,9 @@ Q2NSViz is organized around a small set of focused roles.
 
 @section q2nsviz_json_format Trace File Format
 
-Q2NSViz reads the JSON wire format produced by Q2NS.  Event type strings and field
-keys are part of the Q2NS public API and are **never** renamed inside Q2NSViz:
-
-| Event type | Key fields |
-|---|---|
-| `createNode` | `t_ns`, `label`, `x`, `y` |
-| `createChannel` | `t_ns`, `from`, `to`, `kind` |
-| `createQubit` | `t_ns`, `label`, `node` |
-| `createCbit` | `t_ns`, `label`, `node` |
-| `entangle` | `t_ns`, `bits` |
-| `sendQubit` | `t0_ns`, `t1_ns`, `bit`, `from`, `to` |
-| `sendCbit` | `t0_ns`, `t1_ns`, `bit`, `from`, `to` |
-| `sendPacket` | `t0_ns`, `t1_ns`, `from`, `to`, `label`, `protocol` (optional) |
-| `measure` | `t_ns`, `bit`, `base` |
-| `graphMeasure` | `t_ns`, `bit`, `base`, `supportNode` (optional) |
-| `removeQubit` | `t_ns`, `bit`, `reason` (optional) |
-| `removeCbit` | `t_ns`, `bit` |
-| `traceText` | `t_ns`, `text`, `node` (optional) |
+The format is defined in the [trace-format specification](trace-format.md), together with
+a JSON Schema of the events: event types and fields, timing, ordering, validation,
+versioning and extension.
 
 The `entangle`, `measure`, and `graphMeasure` events accept an optional `duration_ns`
 field giving the operation's processing time. Events are emitted at operation completion;
@@ -105,26 +90,27 @@ in both cases.
 
 <a href="https://ieeexplore.ieee.org/document/11322738">[1]</a>
 <em>Quantum Internet Architecture: Unlocking Quantum-Native Routing via Quantum Addressing (invited paper)</em>.
-Marcello Caleffi and Angela Sara Cacciapuoti —
+Marcello Caleffi and Angela Sara Cacciapuoti.
 IEEE Transactions on Communications, vol. 74, pp. 3577-3599, 2026.
 
 <a href="https://doi.org/10.1016/j.comnet.2026.112292">[2]</a>
 <em>An Extensible Quantum Network Simulator Built on ns-3: Q2NS Design and Evaluation</em>.
-Adam Pearson, Francesco Mazza, Marcello Caleffi, Angela Sara Cacciapuoti —
+Adam Pearson, Francesco Mazza, Marcello Caleffi, Angela Sara Cacciapuoti.
 Computer Networks (Elsevier) 2026.
 
-<a href="https://doi.org/10.5281/zenodo.18980972">[3]</a>
+<a href="https://ieeexplore.ieee.org/document/11500383">[3]</a>
 <em>Q2NS: A Modular Framework for Quantum Network Simulation in ns-3 (invited paper)</em>.
-Adam Pearson, Francesco Mazza, Marcello Caleffi, Angela Sara Cacciapuoti —
-Proc. QCNC 2026.
+Adam Pearson, Francesco Mazza, Marcello Caleffi, Angela Sara Cacciapuoti.
+Proc. QCNC 2026, pp. 465-470.
 
-<a href="https://doi.org/10.48550/arXiv.2604.02112">[4]</a>
-<em>Q2NS Demo: a Quantum Network Simulator based on ns-3</em>.
-Francesco Mazza, Adam Pearson, Marcello Caleffi, Angela Sara Cacciapuoti — 2026.
+<a href="https://ieeexplore.ieee.org/document/11627587">[4]</a>
+<em>Q2NS Demo: A Quantum Network Simulator Based on ns-3</em>.
+Francesco Mazza, Adam Pearson, Marcello Caleffi, Angela Sara Cacciapuoti.
+Proc. IEEE SMARTCOMP Companion 2026, pp. 138-140.
 
-[5]
+<a href="https://doi.org/10.48550/arXiv.2607.12444">[5]</a>
 <em>Q2NSViz: An Open-source Standalone Visualizer for Quantum Network Simulations</em>.
-Francesco Mazza, Marcello Caleffi, Angela Sara Cacciapuoti — 2026 (submitted).
+Francesco Mazza, Marcello Caleffi, Angela Sara Cacciapuoti. 2026 (submitted).
 
 @section q2nsviz_acknowledgement Acknowledgement
 
@@ -140,45 +126,46 @@ granting authority can be held responsible for them.
 
 Covers all symbols defined in `q2nsviz/logic.py`:
 - @ref q2nsviz::logic::Node, @ref q2nsviz::logic::Channel, @ref q2nsviz::logic::Qubit,
-  @ref q2nsviz::logic::ClassicalBit — lightweight dataclasses that mirror Q2NS network
+  @ref q2nsviz::logic::ClassicalBit "ClassicalBit": lightweight dataclasses that mirror Q2NS network
   topology, qubit, and classical-bit state.
-- @ref q2nsviz::logic::UnionFind — disjoint-set structure used for computing entanglement components.
-- @ref q2nsviz::logic::Snapshot — immutable per-instant view of the reconstructed network state,
+- @ref q2nsviz::logic::UnionFind "UnionFind": disjoint-set structure used for computing entanglement components.
+- @ref q2nsviz::logic::Snapshot "Snapshot": immutable per-instant view of the reconstructed network state,
   returned by `snapshot_at(t_ns)` and dispatched by the controller to the views.
-- @ref q2nsviz::logic::SimulationStateManager — the central replay engine; ingests a trace (file path
-  or parsed event list) and exposes the state via `snapshot_at(t_ns)` / `seek(t_ns)`.
-- @ref q2nsviz::logic::EventFileParser — reads NDJSON and JSON-array trace files from disk.
+- @ref q2nsviz::logic::SimulationStateManager "SimulationStateManager": the central replay engine;
+  ingests a trace (file path or parsed event list) and exposes the state via `snapshot_at(t_ns)`
+  / `seek(t_ns)`.
+- @ref q2nsviz::logic::EventFileParser "EventFileParser": reads NDJSON and JSON-array trace files from disk.
 
 
 @defgroup q2nsviz_canvas Network Canvas
 @brief QPainter widget that renders the network topology and quantum state.
 
 Covers all symbols defined in `q2nsviz/ui/canvas.py`:
-- @ref q2nsviz::ui::canvas::NetworkCanvas — the main rendering widget.  Executes a fixed sequence of
+- @ref q2nsviz::ui::canvas::NetworkCanvas "NetworkCanvas": the main rendering widget.  Executes a fixed sequence of
   layered paint passes each frame (background, channels, nodes, lost qubits,
   measured qubits, in-flight qubits, classical packets, in-flight cbits,
   entanglement links, legend, and the current-time traceText overlay).
 
 
 @defgroup q2nsviz_charts Chart Panel
-@brief Matplotlib-based time-series and bar-chart visualisation.
+@brief Matplotlib-based time-series and bar-chart visualization.
 
 Covers all symbols defined in `q2nsviz/ui/charts.py`:
-- @ref q2nsviz::ui::charts::ChartCanvas — wraps a Matplotlib figure; plots live qubits, entangled states,
-  and total measurements as step-function time series, plus a per-node bar chart
+- @ref q2nsviz::ui::charts::ChartCanvas "ChartCanvas": wraps a Matplotlib figure; plots live qubits,
+  entangled states, and total measurements as step-function time series, plus a per-node bar chart
   snapshot at the current simulation time.
-- `_expand_series` — module-level helper that converts keyframe arrays into step
+- `_expand_series`: module-level helper that converts keyframe arrays into step
   functions suitable for plotting.
-- `_make_ticks` — tick-list generator that always includes the axis endpoints.
+- `_make_ticks`: tick-list generator that always includes the axis endpoints.
 
 
 @defgroup q2nsviz_panels Side Panels
 @brief Transport controls and tabbed information panel.
 
 Covers all symbols defined in `q2nsviz/ui/panels.py`:
-- @ref q2nsviz::ui::panels::ControlPanel — play/pause/step buttons, time scrubber, and speed slider.
+- @ref q2nsviz::ui::panels::ControlPanel "ControlPanel": play/pause/step buttons, time scrubber, and speed slider.
   Emits `play_clicked` and `pause_clicked` signals consumed by the main window.
-- @ref q2nsviz::ui::panels::InfoPanel — tabbed widget containing the event log, statistics table,
+- @ref q2nsviz::ui::panels::InfoPanel "InfoPanel": tabbed widget containing the event log, statistics table,
   entanglement-states table, and the optional ChartCanvas.
 
 
@@ -186,12 +173,12 @@ Covers all symbols defined in `q2nsviz/ui/panels.py`:
 @brief Top-level application window, playback controller, and entry point.
 
 Covers all symbols defined in `q2nsviz/ui/window.py` and `q2nsviz/cli.py`:
-- @ref q2nsviz::ui::window::QuantumVisualizerWindow — owns the state manager, canvas, and panels;
-  delegates all time-navigation to `PlaybackController` and propagates
+- @ref q2nsviz::ui::window::QuantumVisualizerWindow "QuantumVisualizerWindow": owns the state manager,
+  canvas, and panels; delegates all time-navigation to `PlaybackController` and propagates
   updates to all child widgets through `_update_visualization()`.
-- @ref q2nsviz::ui::window::PlaybackController — owns the `QTimer`, current simulation time, and all
-  time-navigation methods (play, pause, step, scrub, jump).
-- `main()` — creates the `QApplication`, shows the window, and optionally loads a trace
+- @ref q2nsviz::ui::window::PlaybackController "PlaybackController": owns the `QTimer`, current
+  simulation time, and all time-navigation methods (play, pause, step, scrub, jump).
+- `main()`: creates the `QApplication`, shows the window, and optionally loads a trace
   passed by the caller.  Command-line arguments are parsed in `q2nsviz/cli.py`, which
   backs both the `q2nsviz` console script and `python -m q2nsviz`.
 """

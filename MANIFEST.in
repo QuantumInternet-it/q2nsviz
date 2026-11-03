@@ -1,9 +1,9 @@
 include LICENSE
 include README.md
 include CITATION.cff
-include requirements.txt
+include doc/trace-format.md doc/trace-format.schema.json
 recursive-include q2nsviz/ui/assets *.png
 recursive-include q2nsviz/example_traces *.json
-# The whole suite, so the sdist's test/ dir is runnable (conftest.py + helpers.py
-# are not picked up by setuptools' default sdist heuristics).
+# The whole suite, so that the test/ directory of the sdist is runnable
+# (helpers.py is not picked up by the default sdist rules of setuptools).
 recursive-include test *.py

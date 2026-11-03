@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "q2nsviz"
-version = "0.1.0"
-description = "Desktop trace visualizer for Q2NS quantum network simulations"
+dynamic = ["version"]
+description = "Desktop trace visualizer for quantum network simulations"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -24,12 +24,14 @@ dependencies = [
 [project.optional-dependencies]
 test = [
     "pytest>=8.0",
-    "pytest-qt>=4.4",
+    "jsonschema>=4.18",
 ]
 
 [project.urls]
 Homepage = "https://github.com/QuantumInternet-it/q2nsviz"
 Repository = "https://github.com/QuantumInternet-it/q2nsviz"
+Documentation = "https://quantuminternet-it.github.io/q2nsviz/"
+Issues = "https://github.com/QuantumInternet-it/q2nsviz/issues"
 
 [project.scripts]
 q2nsviz = "q2nsviz.cli:main"
@@ -38,6 +40,9 @@ q2nsviz = "q2nsviz.cli:main"
 # test/ and doc/.
 [tool.setuptools]
 packages = ["q2nsviz", "q2nsviz.ui"]
+
+[tool.setuptools.dynamic]
+version = {attr = "q2nsviz.__version__"}
 
 [tool.setuptools.package-data]
 "q2nsviz" = ["example_traces/*.json"]
