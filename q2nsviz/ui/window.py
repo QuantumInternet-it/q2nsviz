@@ -15,12 +15,15 @@ from PyQt6.QtCore import QSize, Qt, QTimer
 from PyQt6.QtGui import QColor, QFontDatabase, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QSpacerItem,
@@ -422,6 +425,15 @@ class QuantumVisualizerWindow(QMainWindow):
             }}
         """)
         self.statusBar().showMessage("Ready. Load a simulation file to begin.")
+        self._trace_issues: list[str] = []
+        self._issues_button = QPushButton()
+        self._issues_button.setFlat(True)
+        self._issues_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._issues_button.setToolTip("List the issues found when the trace was loaded")
+        self._issues_button.clicked.connect(self._show_trace_issues)
+        self._issues_button.hide()
+        self._style_issues_button()
+        self.statusBar().addPermanentWidget(self._issues_button)
         self._setup_shortcuts()
 
     DEFAULT_SIZE = (1600, 948)
@@ -624,14 +636,16 @@ class QuantumVisualizerWindow(QMainWindow):
 
         Calls ``EventFileParser.load_from_file()``, resets the state manager,
         and repaints all child widgets at simulation time zero.  Parse errors and
-        validation issues are counted in the status bar and written to the log,
-        without aborting the load.
+        validation issues are written to the log and counted by an indicator in
+        the status bar, which lists them on a click until the next load, without
+        aborting the load.
 
         @param filename  Absolute path to the trace file.
         @warning         Displays a ``QMessageBox.critical`` dialog on
                          ``OSError`` or any unexpected exception.
         """
         self._last_filename = filename
+        self._set_trace_issues([])
         try:
             events, parse_errors = EventFileParser.load_from_file(filename)
             self.state_manager.load_events(events)
@@ -639,13 +653,10 @@ class QuantumVisualizerWindow(QMainWindow):
             self.canvas.reset()
             self._update_visualization()
             QTimer.singleShot(0, self._prepare_charts)
-            status = f"Loaded: {os.path.basename(filename)} ({len(events)} events)"
+            self.statusBar().showMessage(f"Loaded: {os.path.basename(filename)} ({len(events)} events)")
             if parse_errors:
-                status += f" | {len(parse_errors)} line(s) skipped (parse errors)"
                 logger.warning("Parse errors in %s: %s", filename, parse_errors)
-            if self.state_manager.validation_issues:
-                status += f" | {len(self.state_manager.validation_issues)} validation issue(s), see the log"
-            self.statusBar().showMessage(status)
+            self._set_trace_issues([*parse_errors, *self.state_manager.validation_issues])
         except Exception as exc:
             QMessageBox.critical(self, "Load Error", f"Failed to load file:\n{exc}")
             logger.exception("Failed to load file: %s", filename)
@@ -665,7 +676,53 @@ class QuantumVisualizerWindow(QMainWindow):
         self.info_panel.update_log([], 0)
         self.info_panel.entangle_table.setRowCount(0)
         self.info_panel.stats_table.setRowCount(0)
+        self._set_trace_issues([])
         self.statusBar().showMessage("Ready. Load a simulation file to begin.")
+
+    def _set_trace_issues(self, issues: list[str]) -> None:
+        """Show the status-bar indicator of the issues found in the loaded trace, or hide it if there are none."""
+        self._trace_issues = issues
+        count = len(issues)
+        self._issues_button.setText(f"⚠ {count} trace issue{'' if count == 1 else 's'}")
+        self._issues_button.setVisible(count > 0)
+
+    def _style_issues_button(self) -> None:
+        """Color the trace-issue indicator after the active palette."""
+        self._issues_button.setStyleSheet(
+            f"QPushButton {{ color: {Theme.WARNING.name()}; background: transparent; border: none;"
+            f" font-size: 12px; font-weight: 600; padding: 0 6px; }}"
+            f" QPushButton:hover {{ text-decoration: underline; }}"
+        )
+
+    def _show_trace_issues(self) -> None:
+        """List the issues found in the loaded trace, in a dialog that does not block the window."""
+        dialog = QDialog(self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setWindowTitle("Trace issues")
+        dialog.resize(820, 420)
+        dialog.setStyleSheet(
+            f"QDialog, QPlainTextEdit {{ background-color: {Theme.BG_MEDIUM.name()};"
+            f" color: {Theme.TEXT_PRIMARY.name()}; }}"
+            f" QLabel {{ color: {Theme.TEXT_SECONDARY.name()}; background: transparent; }}"
+            f" QPushButton {{ background-color: {Theme.PRIMARY.name()}; color: white; border: none;"
+            f" border-radius: 4px; padding: 5px 16px; }}"
+        )
+        intro = QLabel(
+            f"Found when {os.path.basename(self._last_filename or 'the trace')} was loaded. The rest of the "
+            "trace is replayed: only the events marked as skipped or not replayed are left out of the view. "
+            "Lines are those of the file; events are numbered from 0, lines that are not JSON excluded."
+        )
+        intro.setWordWrap(True)
+        listing = QPlainTextEdit("\n".join(self._trace_issues))
+        listing.setReadOnly(True)
+        listing.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(intro)
+        layout.addWidget(listing)
+        layout.addWidget(buttons)
+        dialog.open()
 
     def _update_visualization(self):
         """Query the replay engine once and dispatch the state to all child widgets.
@@ -822,6 +879,7 @@ class QuantumVisualizerWindow(QMainWindow):
             )
         if hasattr(self, "_logo_label"):
             self._apply_logo()
+        self._style_issues_button()
         self.control_panel.apply_theme()
         self.info_panel.apply_theme()
         self.canvas.apply_theme()

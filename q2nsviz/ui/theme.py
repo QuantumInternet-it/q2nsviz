@@ -51,6 +51,7 @@ _LIGHT: dict[str, QColor] = {
     "PACKET_TCP": QColor("#1a7f37"),  # TCP classical packet
     "PACKET_UDP": QColor("#bc4c00"),  # UDP classical packet
     "CBIT": QColor("#cc6600"),  # classical bit square marker
+    "WARNING": QColor("#9a6700"),
 }
 
 _DARK: dict[str, QColor] = {
@@ -80,6 +81,7 @@ _DARK: dict[str, QColor] = {
     "PACKET_TCP": QColor("#3fb950"),  # TCP classical packet
     "PACKET_UDP": QColor("#f0883e"),  # UDP classical packet
     "CBIT": QColor("#ffa657"),  # classical bit square marker
+    "WARNING": QColor("#d29922"),
 }
 
 _active_palette: dict[str, QColor] = _LIGHT
@@ -147,6 +149,12 @@ class Theme(metaclass=_ThemeMeta):
     | ``PACKET_CLASSICAL`` | Unknown or generic classical packet |
     | ``PACKET_TCP`` | TCP classical packet |
     | ``PACKET_UDP`` | UDP classical packet |
+
+    **Interface**
+
+    | Constant | Semantic |
+    |---|---|
+    | ``WARNING`` | Issues found in the loaded trace, listed from the status bar |
     """
 
 

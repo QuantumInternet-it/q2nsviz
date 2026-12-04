@@ -27,9 +27,9 @@ pytest.importorskip("PyQt6")
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from helpers import loaded, make_random_events, make_two_node_events
-from PyQt6.QtCore import QPointF, QRectF
+from PyQt6.QtCore import QEvent, QPointF, QRectF
 from PyQt6.QtGui import QImage
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QDialog, QPlainTextEdit
 
 from q2nsviz import SimulationStateManager
 from q2nsviz.logic import EventFileParser
@@ -249,6 +249,42 @@ def test_tables_show_the_state_of_the_replay_after_any_jump(app, tmp_path):
     win.load_file(str(trace))
     for _ in range(30):
         check(rng.choice(manager.time_array))
+    win.close()
+
+
+def test_trace_issues_stay_listed_in_the_status_bar_until_the_next_load(app, tmp_path):
+    """Test that the issues found when a trace is loaded are counted in the status bar
+    through the whole playback, listed on a click, and cleared by a trace without issues,
+    and that the fields which crashed the canvas of v0.2.0 never reach it.
+    """
+    events = [
+        *make_two_node_events(with_entangle=True),
+        {"type": "sendPacket", "t0_ns": 160, "t1_ns": 200, "from": "Alice", "to": "Bob", "label": 5},
+        {"type": "createNode", "t_ns": 160, "label": 7},
+        {"type": "futureEventType", "t_ns": 170},
+    ]
+    trace = tmp_path / "issues.ndjson"
+    trace.write_text("\n".join(json.dumps(event) for event in events) + "\nnot json\n")
+    win = QuantumVisualizerWindow()
+    win.show()
+    win.load_file(str(trace))
+    issues = list(win._trace_issues)
+    assert len(issues) == 4 and issues[0].startswith("Line 10:")
+    for t_ns in win.state_manager.time_array:
+        win.playback.current_sim_time_ns = t_ns
+        win._update_visualization()
+        win.canvas.grab()
+        assert win._issues_button.isVisible() and win._issues_button.text() == "⚠ 4 trace issues"
+    for _ in range(3):
+        win._show_trace_issues()
+        dialog = win.findChild(QDialog)
+        assert dialog.findChild(QPlainTextEdit).toPlainText().splitlines() == issues
+        dialog.close()
+        app.processEvents()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert win.findChild(QDialog) is None
+    win.load_file(str(_EXAMPLES[0]))
+    assert not win._issues_button.isVisible() and win._trace_issues == []
     win.close()
 
 

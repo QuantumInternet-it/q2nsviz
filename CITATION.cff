@@ -3,8 +3,8 @@ message: "If you use Q2NSViz in your research, please cite the Q2NSViz reference
 title: "Q2NSViz: Quantum Network Trace Visualizer"
 abstract: "Q2NSViz is a desktop companion for the Q2NS quantum network simulator that replays JSON trace files, written by Q2NS or by any other simulator, and renders an interactive, time-stepped view of quantum network protocols, entanglement dynamics, and classical/quantum traffic."
 type: software
-version: "0.2.0"
-date-released: "2026-11-03"
+version: "0.2.1"
+date-released: "2026-12-04"
 license: MIT
 doi: "10.5281/zenodo.21216676"
 repository-code: "https://github.com/QuantumInternet-it/q2nsviz"

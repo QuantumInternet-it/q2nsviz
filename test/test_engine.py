@@ -328,24 +328,96 @@ def test_validation_reports_every_inconsistency_and_replays_the_trace(caplog):
     assert len(sm.events) == len(events)
 
 
-def test_unreplayable_events_are_skipped_and_unknown_types_ignored():
-    """Events that cannot be replayed are reported and skipped, and unknown types are ignored."""
-    events = make_two_node_events()
-    events += [
+def test_unreplayable_events_are_skipped_and_unsupported_types_reported():
+    """Events without their time, or with a field that could not be drawn, are reported and skipped, and
+    every unsupported event type is reported once, with the count of its events, which are not replayed.
+    """
+    events = make_two_node_events(with_entangle=True)
+    skipped = [
         42,
-        {"type": "measure", "t_ns": "40", "bit": "q0", "base": "Z"},
+        {"type": "measure", "t_ns": "160", "bit": "q0", "base": "Z"},
         {"type": "measure", "t_ns": None, "bit": "q0", "base": "Z"},
-        {"type": "entangle", "t_ns": 45, "duration_ns": "5", "bits": ["q0", "q1"]},
-        {"type": "entangle", "t_ns": 45, "bits": 5},
-        {"type": "entangle", "t_ns": 45, "bits": ["q0", 5]},
-        {"type": "sendQubit", "t0_ns": 46, "t1_ns": None, "bit": "q1", "from": "Bob", "to": "Alice"},
-        {"type": "futureEventType", "t_ns": 48, "data": 42},
-        {"type": "entangle", "t_ns": 50, "bits": ["q0", "q1"]},
+        {"type": "measure", "bit": "q0", "base": "Z"},
+        {"type": "entangle", "t_ns": 160, "duration_ns": "5", "bits": ["q0", "q1"]},
+        {"type": "entangle", "t_ns": 160, "bits": 5},
+        {"type": "entangle", "t_ns": 160, "bits": ["q0", 5]},
+        {"type": "sendQubit", "t0_ns": 160, "t1_ns": None, "bit": "q1", "from": "Bob", "to": "Alice"},
+        {"type": "sendQubit", "t0_ns": 160, "bit": "q1", "from": "Bob", "to": "Alice"},
+        {"type": "createNode", "t_ns": 160, "label": 5},
+        {"type": "createNode", "t_ns": 160, "label": "C", "x": "10", "y": 10},
+        {"type": "createChannel", "t_ns": 160, "from": "Alice", "to": "Bob", "kind": ["quantum"]},
+        {"type": "createQubit", "t_ns": 160, "label": "q2", "node": ["Alice"]},
+        {"type": "graphMeasure", "t_ns": 160, "bit": "q0", "base": None},
+        {"type": "sendPacket", "t0_ns": 160, "t1_ns": 170, "from": "Alice", "to": "Bob", "protocol": None},
     ]
-    sm = loaded(events)
-    assert sum(issue.endswith("skipped") for issue in sm.validation_issues) == 7
-    assert len(sm.events) == len(events) - 7
-    assert sm.snapshot_at(sm.t_max).entangled_states == {"q0": ("q0", "q1")}
+    first = len(events) + len(skipped)
+    unsupported = [
+        {"type": "futureEventType", "t_ns": 170, "data": 42},
+        {"type": "entanglement", "t_ns": 170, "bits": ["q0", "q1"]},
+        {"type": "futureEventType", "t_ns": 180},
+    ]
+    sm = loaded([*events, *skipped, *unsupported])
+    assert sum(issue.endswith(", skipped") for issue in sm.validation_issues) == len(skipped)
+    assert sm.validation_issues[-2:] == [
+        f"Event #{first} (futureEventType): event type not supported, 2 events not replayed",
+        f"Event #{first + 1} (entanglement): event type not supported, 1 event not replayed",
+    ]
+    assert len(sm.events) == len(events) + len(unsupported)
+    end = sm.snapshot_at(sm.t_max)
+    assert end.entangled_states == {"q0": ("q0", "q1")} and not end.measured_qubits
+    assert sorted(end.nodes) == ["Alice", "Bob"] and len(end.channels) == 1 and sorted(end.qubits) == ["q0", "q1"]
+
+
+def test_what_the_replay_cannot_honor_is_reported_once_when_the_trace_is_loaded(caplog):
+    """Entangling a measured qubit, an X measurement without a valid support node and an unknown basis are
+    reported once, at load, and never logged again by the replay; measuring a qubit without edges is no issue.
+    """
+    events = make_linear_graph_state_events()
+    events += [
+        {"type": "createQubit", "t_ns": 100, "label": "q3", "node": "Bob"},
+        {"type": "graphMeasure", "t_ns": 150, "bit": "q3", "base": "Y"},
+        {"type": "graphMeasure", "t_ns": 200, "bit": "q1", "base": "X", "supportNode": "q9"},
+        {"type": "measure", "t_ns": 300, "bit": "q0", "base": "Z"},
+        {"type": "entangle", "t_ns": 400, "bits": ["q0", "q2"]},
+        {"type": "graphMeasure", "t_ns": 500, "bit": "q2", "base": "w"},
+    ]
+    with caplog.at_level(logging.WARNING):
+        sm = loaded(events)
+        for _ in range(3):
+            for t in (*sm.time_array, 0):
+                sm.snapshot_at(t)
+    assert sm.validation_issues == [
+        "Event #13 (graphMeasure): unknown basis 'w', replayed as Z: "
+        "the replayed graph may differ from the simulator's",
+        "Event #10 (graphMeasure): supportNode 'q9' is not a neighbor, 'q0' used instead (first neighbor in "
+        "alphabetical order): the replayed graph is equivalent to the simulator's up to local operations, "
+        "but may be drawn differently",
+        "Event #12 (entangle): 'q0' is already measured, the entanglement is not replayed",
+    ]
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Trace validation: {issue}" for issue in sm.validation_issues
+    ]
+    assert _edges(sm.snapshot_at(250)) == {"q0": {"q2"}, "q2": {"q0"}}
+    assert not _edges(sm.snapshot_at(500))
+
+
+def test_replay_issues_keep_the_numbering_of_the_given_list():
+    """Skipped events do not shift the number of a later issue, and an event given twice is reported twice."""
+    entangle = {"type": "entangle", "t_ns": 30, "bits": ["a", "b"]}
+    events = [
+        {"type": "createNode", "label": "N"},
+        {"type": "createQubit", "t_ns": 10, "label": "a", "node": "N"},
+        {"type": "measure", "bit": "a"},
+        {"type": "createQubit", "t_ns": 10, "label": "b", "node": "N"},
+        {"type": "measure", "t_ns": 20, "bit": "a"},
+        entangle,
+        entangle,
+    ]
+    assert loaded(events).validation_issues == [
+        "Event #2 (measure): 't_ns' is missing, skipped",
+        "Event #5 (entangle): 'a' is already measured, the entanglement is not replayed",
+        "Event #6 (entangle): 'a' is already measured, the entanglement is not replayed",
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -388,8 +460,10 @@ def test_seek_and_backward_jumps_keep_the_replay_consistent():
     assert not any(getattr(empty, name) for name in fields) and not sm.qubits
 
 
-def test_returned_snapshots_never_change():
-    """A returned snapshot keeps its content while the manager moves, jumps back or loads another trace."""
+def test_returned_snapshots_and_given_lists_never_change():
+    """A returned snapshot keeps its content while the manager moves, jumps back or loads another trace,
+    and the manager never changes the list it is given, even when it loads that list again or is reset.
+    """
     events = make_random_events(7)
     sm, ref = loaded(events, interval=16), loaded(events)
     t = sm.time_array[len(sm.time_array) // 2]
@@ -397,16 +471,24 @@ def test_returned_snapshots_never_change():
 
     def history(s):
         sets = (s.measured_qubits, s.removed_qubits, s.discarded_qubits, s.lost_qubits, s.removed_cbits)
-        return (dict(s.qubits), dict(s.cbits), *map(frozenset, sets), s.live_qubits, s.live_cbits)
+        topology = (dict(s.nodes), list(s.channels))
+        return (*topology, dict(s.qubits), dict(s.cbits), *map(frozenset, sets), s.live_qubits, s.live_cbits)
 
     before = history(snap)
     sm.snapshot_at(sm.t_max)
     sm.snapshot_at(0)
     sm._snapshot_at_uncached(sm.time_array[3])
     assert snap == expected
-    sm.load_events(make_random_events(1))
+    sm.load_events(make_two_node_events())
     sm.snapshot_at(sm.t_max)
     assert history(snap) == before == history(expected)
+
+    given = make_two_node_events()
+    first, second = loaded(given), loaded(given)
+    first.load_events(given)
+    assert len(first.events) == len(given)
+    first.reset()
+    assert given == make_two_node_events() and len(second.events) == len(given)
 
 
 def test_checkpoints_hold_the_live_state_and_bound_every_jump(monkeypatch):

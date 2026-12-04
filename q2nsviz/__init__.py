@@ -20,7 +20,7 @@ interface lives in the ``q2nsviz.ui`` subpackage and is imported on demand.
 
 from .logic import Channel, ClassicalBit, EventFileParser, Node, Qubit, SimulationStateManager, Snapshot, UnionFind
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "Channel",

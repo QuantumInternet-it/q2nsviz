@@ -20,6 +20,31 @@ logger = logging.getLogger(__name__)
 
 _NEVER = sys.maxsize
 
+_TIMED_EVENT_TYPES = frozenset(
+    {"createQubit", "createCbit", "entangle", "measure", "graphMeasure", "removeQubit", "removeCbit", "traceText"}
+)
+_TRANSFER_EVENT_TYPES = frozenset({"sendQubit", "sendCbit", "sendPacket"})
+_UNTIMED_EVENT_TYPES = frozenset({"traceFormat", "createNode", "createChannel"})
+_SUPPORTED_EVENT_TYPES = _UNTIMED_EVENT_TYPES | _TIMED_EVENT_TYPES | _TRANSFER_EVENT_TYPES
+
+
+class _UnreplayableError(Exception):
+    """An event that cannot be replayed; the message says why, and the event is skipped."""
+
+
+def _absent(event: dict[str, Any], field: str) -> str:
+    """Describe a field without a value: missing from *event*, or null."""
+    return f"'{field}' is {'null' if field in event else 'missing'}"
+
+
+def _index_before_skipping(idx: int, skipped: list[int]) -> int:
+    """Map *idx* back to the list given to ``load_events()``, from which the sorted *skipped* were removed."""
+    for dropped in skipped:
+        if dropped > idx:
+            break
+        idx += 1
+    return idx
+
 
 # ---------------------------------------------------------------------------
 # Data structures
@@ -513,7 +538,9 @@ class SimulationStateManager:
     ``createQubit``, ``sendQubit``, ``removeQubit``,
     ``createCbit``, ``sendCbit``, ``removeCbit``,
     ``entangle``, ``measure``, ``graphMeasure``,
-    ``sendPacket``, ``traceText``.
+    ``sendPacket``, ``traceText``, and the ``traceFormat`` header.
+    Events of any other type are reported in ``validation_issues``, once
+    per type, and not replayed.
     @ingroup q2nsviz_engine
     """
 
@@ -558,6 +585,7 @@ class SimulationStateManager:
         self._pos: int = 0
         self._ent_version: int = 0
         self._ref: _ReferenceState | None = None
+        self._notes: list[tuple[int, str]] | None = None
         self._clear_history()
 
     # -- History of the trace, read through the replay position ---------------
@@ -703,7 +731,7 @@ class SimulationStateManager:
                     q_node_at[label].append(k)
                     q_nodes[label].append(event.get("node"))
                 refresh(k, label)
-            elif kind in ("arriveEndQubit", "arriveQubit"):
+            elif kind == "arriveEndQubit":
                 bit = event["bit"]
                 if bit in q_first:
                     q_node_at[bit].append(k)
@@ -719,7 +747,7 @@ class SimulationStateManager:
                 else:
                     c_node_at[label].append(k)
                     c_nodes[label].append(event.get("node"))
-            elif kind in ("arriveEndCbit", "arriveCbit"):
+            elif kind == "arriveEndCbit":
                 bit = event["bit"]
                 if bit in c_first:
                     c_node_at[bit].append(k)
@@ -768,12 +796,18 @@ class SimulationStateManager:
         return _LostLabels(removed, self._r_first, self._m_first, self._d_first, pos, count)
 
     def reset(self):
-        """Clear all loaded state."""
+        """Clear all loaded state.
+
+        The containers that outlive a load -- the event list, and the nodes
+        and channels held by every ``Snapshot`` -- are replaced rather than
+        emptied, so that the list given to ``load_events()`` and the snapshots
+        already returned never change.
+        """
         self.validation_issues = []
-        self.nodes.clear()
-        self.channels.clear()
-        self.events.clear()
-        self.events_by_type.clear()
+        self.nodes = {}
+        self.channels = []
+        self.events = []
+        self.events_by_type = {}
         self.log_events = []
         self._log_times = []
         self.t_max = 0
@@ -798,10 +832,15 @@ class SimulationStateManager:
         ``createChannel`` events immediately; all other event types are
         deferred to ``snapshot_at()``.  Runs ``_validate_events()``, keeps the
         issues in ``validation_issues`` and logs them; malformed events are skipped.
+        What the replay itself cannot honor -- an entanglement with a qubit
+        already measured, a missing or invalid ``supportNode`` -- is found
+        during the single full replay made here, and reported with the rest.
 
         @param source  List of raw event dictionaries from
                        ``EventFileParser``, or the path of a JSON/NDJSON
-                       trace file to load.
+                       trace file to load.  A list is kept as given, unless
+                       events are skipped, and never changed by the manager;
+                       it must not be changed while the trace is loaded.
 
         Calls ``reset()`` before loading, so any previously loaded state is
         discarded.  Each call to ``load_events()`` always starts from a clean
@@ -816,8 +855,6 @@ class SimulationStateManager:
         self.reset()
         skipped: list[int] = []
         self.validation_issues = self._validate_events(events, skipped)
-        for issue in self.validation_issues:
-            logger.warning("Trace validation: %s", issue)
         if skipped:
             drop = set(skipped)
             events = [event for idx, event in enumerate(events) if idx not in drop]
@@ -859,7 +896,19 @@ class SimulationStateManager:
         self._build_timeline()
         self._build_actions()
         self._build_history()
-        self._build_checkpoints()
+        self._notes = []
+        try:
+            self._build_checkpoints()
+        finally:
+            notes, self._notes = self._notes, None
+        if notes:
+            reported = []
+            for pos, note in notes:
+                _, idx, _, _, event = self._actions[pos]
+                reported.append(f"Event #{_index_before_skipping(idx, skipped)} ({event['type']}): {note}")
+            self.validation_issues.extend(dict.fromkeys(reported))
+        for issue in self.validation_issues:
+            logger.warning("Trace validation: %s", issue)
 
     def _build_index(self):
         """Group the events by type, and collect the ``traceText`` events in time order.
@@ -915,23 +964,40 @@ class SimulationStateManager:
         """Validate the event stream and return a list of issue descriptions.
 
         Checks performed:
-        - Events can be replayed; the indices of those that cannot are appended to *skipped*.
+        - Events can be replayed; the indices of those that cannot are appended to *skipped*:
+          events without their time, and fields of a type that could not be drawn.
         - Timestamps are non-negative and non-decreasing (transfers by their departure).
         - t0_ns <= t1_ns for movement events (sendQubit, sendCbit, sendPacket).
         - Labels are present, created once, and referenced after createQubit / createNode.
         - duration_ns windows (``[t_ns - duration_ns, t_ns)``) that reach back
           before t=0 or before the referenced qubit existed.
+        - Graph-measurement bases are X, Y or Z.
+        - Event types are supported; the others are reported once per type.
         """
         issues: list[str] = []
         known_bits: dict[str, int] = {}
         known_nodes: set[str] = set()
+        unsupported: dict[str, tuple[int, int]] = {}
         last_t: int = -1
 
         for idx, ev in enumerate(events):
             try:
                 ev_type = ev.get("type", "")
                 t = ev.get("t_ns")
-                start = t if t is not None else ev.get("t0_ns")
+                if t is not None:
+                    start = t
+                elif ev_type in _TIMED_EVENT_TYPES:
+                    raise _UnreplayableError(_absent(ev, "t_ns"))
+                else:
+                    start = ev.get("t0_ns")
+
+                if ev_type in _TRANSFER_EVENT_TYPES:
+                    t0 = ev.get("t0_ns")
+                    t1 = ev.get("t1_ns")
+                    if t0 is None or t1 is None:
+                        raise _UnreplayableError(_absent(ev, "t0_ns" if t0 is None else "t1_ns"))
+                    if t0 > t1:
+                        issues.append(f"Event #{idx} ({ev_type}): t0_ns={t0} > t1_ns={t1}")
 
                 if start is not None:
                     if start < 0:
@@ -945,22 +1011,24 @@ class SimulationStateManager:
                 elif ev.get("t_ns", 0) is None or ev.get("t0_ns", 0) is None:
                     raise TypeError("null time")
 
-                if ev_type in {"sendQubit", "sendCbit", "sendPacket"}:
-                    t0 = ev.get("t0_ns")
-                    t1 = ev.get("t1_ns", t0)
-                    if t0 is not None and t0 > t1:
-                        issues.append(f"Event #{idx} ({ev_type}): t0_ns={t0} > t1_ns={t1}")
-
                 if ev_type == "createNode":
                     label = ev.get("label")
                     if not label:
                         issues.append(f"Event #{idx} (createNode): missing 'label' field")
                     else:
+                        if not isinstance(label, str):
+                            raise _UnreplayableError("'label' is not a string")
+                        for coordinate in ("x", "y"):
+                            if coordinate in ev and not isinstance(ev[coordinate], int | float):
+                                raise _UnreplayableError(f"'{coordinate}' is not a number")
                         if label in known_nodes:
                             issues.append(f"Event #{idx} (createNode): '{label}' already created")
                         known_nodes.add(label)
 
                 elif ev_type == "createChannel":
+                    for field in ("from", "to", "kind"):
+                        if field in ev and not isinstance(ev[field], str):
+                            raise _UnreplayableError(f"'{field}' is not a string")
                     for field in ("from", "to"):
                         ref = ev.get(field)
                         if ref and ref not in known_nodes:
@@ -969,6 +1037,9 @@ class SimulationStateManager:
                             )
 
                 elif ev_type in {"createQubit", "createCbit"}:
+                    node = ev.get("node")
+                    if node is not None and not isinstance(node, str):
+                        raise _UnreplayableError("'node' is not a string")
                     label = ev.get("label")
                     if not label:
                         issues.append(f"Event #{idx} ({ev_type}): missing 'label' field")
@@ -978,6 +1049,15 @@ class SimulationStateManager:
                         known_bits[label] = t if t is not None else 0
 
                 elif ev_type in {"measure", "graphMeasure", "removeQubit"}:
+                    if ev_type == "graphMeasure":
+                        basis = ev.get("base", "Z")
+                        if not isinstance(basis, str):
+                            raise _UnreplayableError("'base' is not a string")
+                        if basis.upper() not in {"X", "Y", "Z"}:
+                            issues.append(
+                                f"Event #{idx} (graphMeasure): unknown basis '{basis}', replayed as Z: "
+                                "the replayed graph may differ from the simulator's"
+                            )
                     qubit_label = ev.get("bit")
                     if not qubit_label:
                         issues.append(f"Event #{idx} ({ev_type}): missing 'bit' field")
@@ -1024,6 +1104,11 @@ class SimulationStateManager:
                             issues.append(f"Event #{idx} (sendCbit): '{field}' references unknown node '{ref}'")
 
                 elif ev_type == "sendPacket":
+                    label = ev.get("label")
+                    if label is not None and not isinstance(label, str):
+                        raise _UnreplayableError("'label' is not a string")
+                    if "protocol" in ev and not isinstance(ev["protocol"], str):
+                        raise _UnreplayableError("'protocol' is not a string")
                     for field in ("from", "to"):
                         ref = ev.get(field)
                         if ref and ref not in known_nodes:
@@ -1049,11 +1134,22 @@ class SimulationStateManager:
                 elif not ev_type:
                     issues.append(f"Event #{idx}: missing 'type' field")
 
+                elif ev_type not in _SUPPORTED_EVENT_TYPES:
+                    first, count = unsupported.get(ev_type, (idx, 0))
+                    unsupported[ev_type] = (first, count + 1)
+
+            except _UnreplayableError as reason:
+                issues.append(f"Event #{idx} ({ev_type}): {reason}, skipped")
+                if skipped is not None:
+                    skipped.append(idx)
             except (AttributeError, TypeError):
                 issues.append(f"Event #{idx}: malformed event, skipped")
                 if skipped is not None:
                     skipped.append(idx)
 
+        for ev_type, (first, count) in unsupported.items():
+            events_of_type = "1 event" if count == 1 else f"{count} events"
+            issues.append(f"Event #{first} ({ev_type}): event type not supported, {events_of_type} not replayed")
         return issues
 
     @staticmethod
@@ -1118,25 +1214,15 @@ class SimulationStateManager:
                 if not event.get("bit"):
                     logger.warning("sendQubit event missing 'bit': %s", event)
                     continue
-                actions.append((event.get("t0_ns", 0), idx, 0, "transitStartQubit", event))
-                t1 = event.get("t1_ns")
-                if t1 is not None:
-                    actions.append((t1, idx, 1, "arriveEndQubit", event))
-                else:
-                    # Missing t1_ns: the reference replay sets the node from
-                    # t=0 on and never closes the transit window.
-                    actions.append((0, idx, 1, "arriveQubit", event))
+                actions.append((event["t0_ns"], idx, 0, "transitStartQubit", event))
+                actions.append((event["t1_ns"], idx, 1, "arriveEndQubit", event))
 
             elif event_type == "sendCbit":
                 if not event.get("bit"):
                     logger.warning("sendCbit event missing 'bit': %s", event)
                     continue
-                actions.append((event.get("t0_ns", 0), idx, 0, "transitStartCbit", event))
-                t1 = event.get("t1_ns")
-                if t1 is not None:
-                    actions.append((t1, idx, 1, "arriveEndCbit", event))
-                else:
-                    actions.append((0, idx, 1, "arriveCbit", event))
+                actions.append((event["t0_ns"], idx, 0, "transitStartCbit", event))
+                actions.append((event["t1_ns"], idx, 1, "arriveEndCbit", event))
 
             elif event_type == "entangle":
                 duration = event.get("duration_ns", 0) or 0
@@ -1192,9 +1278,6 @@ class SimulationStateManager:
         ``self._pos`` is the index of the action.  Only what can shrink is
         updated here; what accumulates is read from the records of
         ``_build_history()`` through the position.
-
-        The ``arriveQubit`` and ``arriveCbit`` actions only change the host node of
-        a label, which is read from the history records: nothing is applied for them.
         """
         if kind == "createQubit":
             label = event["label"]
@@ -1223,7 +1306,9 @@ class SimulationStateManager:
             labels = event.get("bits", [])
             for i in range(len(labels)):
                 for j in range(i + 1, len(labels)):
-                    self._ent_graph_add_edge(labels[i], labels[j])
+                    refused = self._ent_graph_add_edge(labels[i], labels[j])
+                    if refused is not None and self._notes is not None:
+                        self._notes.append((self._pos, f"{refused}, the entanglement is not replayed"))
         elif kind == "measureStart":
             bit = event.get("bit")
             if bit:
@@ -1249,7 +1334,9 @@ class SimulationStateManager:
             target = event.get("bit")
             if target:
                 self._live_qubits.pop(target, None)
-            self._perform_graph_measurement(target, event.get("base", "Z"), event.get("supportNode"))
+            note = self._perform_graph_measurement(target, event.get("base", "Z"), event.get("supportNode"))
+            if note is not None and self._notes is not None:
+                self._notes.append((self._pos, note))
         elif kind == "removeQubit":
             bit = event["bit"]
             self._live_qubits.pop(bit, None)
@@ -1658,19 +1745,20 @@ class SimulationStateManager:
 
     # -- Entanglement graph helpers ------------------------------------------
 
-    def _ent_graph_add_edge(self, qubit1: str, qubit2: str):
+    def _ent_graph_add_edge(self, qubit1: str, qubit2: str) -> str | None:
         """Toggle the entanglement edge between *qubit1* and *qubit2*.
 
         Models a generic entangling operation: applying it twice is the
         identity, so a second ``entangle`` event on the same pair
         dis-entangles them.
+
+        @returns  ``None``, or why the edge is left unchanged: one of the
+                  qubits is already measured or removed.
         """
         if self._is_measured(qubit1) or self._is_measured(qubit2):
-            logger.warning("Ignoring entangle event: %s or %s is already measured", qubit1, qubit2)
-            return
+            return f"'{qubit1 if self._is_measured(qubit1) else qubit2}' is already measured"
         if self._is_removed(qubit1) or self._is_removed(qubit2):
-            logger.warning("Ignoring entangle event: %s or %s is already removed/lost", qubit1, qubit2)
-            return
+            return f"'{qubit1 if self._is_removed(qubit1) else qubit2}' is already removed"
         self._ent_version += 1
         if qubit2 in self.ent_graph.get(qubit1, set()):
             self.ent_graph[qubit1].discard(qubit2)
@@ -1678,6 +1766,7 @@ class SimulationStateManager:
         else:
             self.ent_graph[qubit1].add(qubit2)
             self.ent_graph[qubit2].add(qubit1)
+        return None
 
     def _ent_graph_remove_vertex(self, qubit: str):
         """Remove *qubit* from the entanglement graph and clean up its edges."""
@@ -1691,7 +1780,7 @@ class SimulationStateManager:
     def _ent_graph_local_complement(self, target: str):
         """Toggle all edges between neighbors of *target* (graph-state LC op)."""
         if target not in self.ent_graph:
-            logger.warning("Qubit %s not found in entanglement graph", target)
+            logger.debug("Qubit %s not found in entanglement graph", target)
             return
 
         self._ent_version += 1
@@ -1710,9 +1799,14 @@ class SimulationStateManager:
                     self.ent_graph[n2].add(n1)
                     logger.debug("  Added edge: [%s, %s]", n1, n2)
 
-    def _perform_graph_measurement(self, target: str, basis: str, support_node: str | None = None):
-        """Execute a graph-state measurement in the given Pauli basis."""
+    def _perform_graph_measurement(self, target: str, basis: str, support_node: str | None = None) -> str | None:
+        """Execute a graph-state measurement in the given Pauli basis.
+
+        @returns  ``None``, or a note when the graph may be drawn differently from
+                  the simulator's: an X measurement without a valid ``supportNode``.
+        """
         basis = basis.upper()
+        note = None
 
         if basis == "Z":
             logger.info("Graph-state Z measurement on %s", target)
@@ -1726,20 +1820,16 @@ class SimulationStateManager:
         elif basis == "X":
             logger.info("Graph-state X measurement on %s", target)
             if target not in self.ent_graph:
-                logger.warning("Qubit %s not found in entanglement graph", target)
-                return
+                logger.debug("Qubit %s not found in entanglement graph", target)
+                return None
             neighbors = sorted(self.ent_graph[target])
             if neighbors:
                 if support_node is None or support_node not in neighbors:
-                    logger.warning(
-                        "graphMeasure on '%s' (X-basis): no valid supportNode in trace "
-                        "(got %r, neighbors: %s). Falling back to alphabetical ('%s'). "
-                        "Displayed topology may differ from the simulator's "
-                        "internal representation.",
-                        target,
-                        support_node,
-                        neighbors,
-                        neighbors[0],
+                    given = f"supportNode '{support_node}' is not a neighbor" if support_node else "no supportNode"
+                    note = (
+                        f"{given}, '{neighbors[0]}' used instead (first neighbor in alphabetical order): "
+                        "the replayed graph is equivalent to the simulator's up to local operations, "
+                        "but may be drawn differently"
                     )
                     support_node = neighbors[0]
                 logger.debug("Adjacent: %s, support node: %s", neighbors, support_node)
@@ -1752,8 +1842,9 @@ class SimulationStateManager:
                 logger.debug("Qubit %s had no neighbors; removed", target)
 
         else:
-            logger.warning("Unknown basis '%s', defaulting to Z measurement", basis)
+            logger.debug("Unknown basis '%s', defaulting to Z measurement", basis)
             self._ent_graph_remove_vertex(target)
+        return note
 
     # -- Query helpers -------------------------------------------------------
 

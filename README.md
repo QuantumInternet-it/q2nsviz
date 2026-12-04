@@ -24,6 +24,7 @@
 - **Entanglement graph**: live view of the entanglement graph including graph-state measurements and local complementations
 - **Charts panel**: time-series plots of live qubits, entangled states, and cumulative measurements, plus a per-node qubit distribution, updated along the timeline; long series are summarized by a band (lowest to highest) and a mean line
 - **Event log**: list of `traceText` protocol messages emitted by the simulation
+- **Trace checks**: what a trace holds but the replay cannot show as written (inconsistencies, events skipped, unsupported event types) is reported once, when the trace is loaded, and counted in the status bar, which lists it on a click
 
 ## Installation
 
@@ -248,7 +249,7 @@ You may additionally cite the software itself. It is archived on Zenodo under a 
   title     = {{Q2NSViz: Quantum Network Trace Visualizer}},
   author    = {Mazza, Francesco and Caleffi, Marcello and Cacciapuoti, Angela Sara},
   year      = {2026},
-  version   = {0.2.0},
+  version   = {0.2.1},
   doi       = {10.5281/zenodo.21216676},
   publisher = {Zenodo},
   url       = {https://doi.org/10.5281/zenodo.21216676}
